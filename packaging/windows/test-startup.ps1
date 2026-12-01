@@ -144,11 +144,12 @@ Assert ($timer.Elapsed.TotalSeconds -lt 10) 'server crash fails promptly'
 Move-Item (Join-Path $backend 'main.original.py') (Join-Path $backend 'main.py') -Force
 Remove-Item (Join-Path $Data 'bin\ff*.exe') -Force
 Remove-Item $env:MT_WINDOW_READY_FILE -Force -ErrorAction SilentlyContinue
-# Hosted runners also have ffmpeg on PATH; exclude those directories so this
-# actually enters the setup path instead of accidentally passing the fast path.
-$oldPath = $env:PATH
-$audioDirs = @(Get-Command ffmpeg, ffprobe -ErrorAction SilentlyContinue | ForEach-Object { Split-Path $_.Source })
-$env:PATH = (($env:PATH -split ';') | Where-Object { $_.TrimEnd('\') -notin $audioDirs }) -join ';'
+# Remove the venv to exercise actual first-run Python and dependency setup.
+# CI uses the upstream Python download host; user launchers retain their mirrors.
+Remove-Item (Join-Path $Data 'venv') -Recurse -Force
+$env:UV_PYTHON_INSTALL_MIRROR = 'https://github.com/astral-sh/python-build-standalone/releases/download'
+$env:UV_HTTP_TIMEOUT = '20'
+$env:UV_HTTP_RETRIES = '1'
 Assert (-not (Test-DepsReady)) 'fixture requires setup before start.bat'
 $oldLocalAppData = $env:LOCALAPPDATA
 $env:LOCALAPPDATA = $testRoot
@@ -157,7 +158,7 @@ $launcher = Start-Process $env:ComSpec -ArgumentList "/d /c `"`"$bat`"`"" -Windo
 try {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $ready = $false
-    while ($timer.Elapsed.TotalSeconds -lt 90) {
+    while ($timer.Elapsed.TotalSeconds -lt 300) {
         if ((Test-Path $env:MT_WINDOW_READY_FILE) -and (Test-HelperReady)) { $ready = $true; break }
         if ($launcher.HasExited) { break }
         Start-Sleep -Seconds 1
@@ -174,7 +175,6 @@ try {
     $bitmap.Dispose()
 } finally {
     $env:LOCALAPPDATA = $oldLocalAppData
-    $env:PATH = $oldPath
     foreach ($name in @('server.pid', 'window.pid')) {
         $file = Join-Path $Data $name
         if (Test-Path $file) { Stop-Process -Id ([int](Get-Content $file)) -Force -ErrorAction SilentlyContinue }
