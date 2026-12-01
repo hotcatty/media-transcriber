@@ -19,6 +19,32 @@ function Write-Log([string]$Message) {
     Add-Content -Path $Log -Value $line -Encoding UTF8
 }
 
+# Continue must be set before any stderr redirect. PS 5.1 + Stop turns the
+# first stderr line into a terminating error, even with 2> or *>.
+function Invoke-Logged([string]$File, [string[]]$ArgumentList) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $output = & $File @ArgumentList 2>&1
+    $code = $LASTEXITCODE
+    if ($null -ne $output) {
+        try {
+            $lines = New-Object System.Collections.Generic.List[string]
+            foreach ($line in @($output)) {
+                if ($line -is [System.Management.Automation.ErrorRecord]) {
+                    [void]$lines.Add($line.ToString())
+                } else {
+                    [void]$lines.Add([string]$line)
+                }
+            }
+            $text = $lines -join "`r`n"
+            if ($text) { Add-Content -Path $Log -Value $text -Encoding UTF8 }
+        } catch { }
+    }
+    $ErrorActionPreference = $prev
+    if ($null -eq $code) { return 1 }
+    return [int]$code
+}
+
 function Show-Alert([string]$Message) {
     Add-Type -AssemblyName System.Windows.Forms | Out-Null
     [System.Windows.Forms.MessageBox]::Show($Message, "猫听转文字") | Out-Null
@@ -28,7 +54,7 @@ function Copy-Diagnostics([string]$Message) {
     $lines = @(
         "猫听转文字 诊断",
         "time=$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
-        "launcher=windows-20261113a",
+        "launcher=windows-20261201a",
         "os=$([Environment]::OSVersion.VersionString)",
         "root=$Root",
         "error=$Message",
@@ -111,6 +137,7 @@ function Show-DiagWindow([string]$Text) {
 }
 
 function Fail([string]$Message) {
+    $script:DidFail = $true
     Write-Host ""
     Write-Host "启动失败：$Message"
     try { Write-Log "ERROR: $Message" } catch {}
@@ -526,8 +553,8 @@ function Apply-StagedUpdate {
 function Test-DepsReady {
     $py = Join-Path $Data "venv\Scripts\python.exe"
     if (-not (Test-Path $py)) { return $false }
-    & $py -c "import fastapi, uvicorn, yt_dlp, webview" *> $null
-    if ($LASTEXITCODE -ne 0) { return $false }
+    $code = Invoke-Logged $py @("-c", "import fastapi, uvicorn, yt_dlp, webview")
+    if ($code -ne 0) { return $false }
     $ff = Join-Path $Data "bin\ffmpeg.exe"
     $fp = Join-Path $Data "bin\ffprobe.exe"
     if ((Test-Path $ff) -and (Test-Path $fp)) { return $true }
@@ -559,19 +586,19 @@ function Ensure-Venv {
         if ($bundledPy) {
             Write-Log "using bundled python $bundledPy"
             Unblock-File -Path $bundledPy -ErrorAction SilentlyContinue
-            & $uv venv (Join-Path $Data "venv") --python $bundledPy
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $py)) {
-                & $bundledPy -m venv (Join-Path $Data "venv")
+            $code = Invoke-Logged $uv @("venv", (Join-Path $Data "venv"), "--python", $bundledPy)
+            if ($code -ne 0 -or -not (Test-Path $py)) {
+                $code = Invoke-Logged $bundledPy @("-m", "venv", (Join-Path $Data "venv"))
             }
             if (-not (Test-Path $py)) { Fail "没法创建运行环境。" }
         } else {
             Write-Log "no bundled python, try uv install"
             $ok = $false
             foreach ($ver in @("3.12", "3.11")) {
-                & $uv python install $ver
-                if ($LASTEXITCODE -ne 0) { continue }
-                & $uv venv (Join-Path $Data "venv") --python $ver
-                if ($LASTEXITCODE -eq 0 -and (Test-Path $py)) {
+                $code = Invoke-Logged $uv @("python", "install", $ver)
+                if ($code -ne 0) { continue }
+                $code = Invoke-Logged $uv @("venv", (Join-Path $Data "venv"), "--python", $ver)
+                if ($code -eq 0 -and (Test-Path $py)) {
                     $ok = $true
                     break
                 }
@@ -579,8 +606,8 @@ function Ensure-Venv {
             if (-not $ok) { Fail "没法准备 Python。请删掉旧文件后重新下载再打开。" }
         }
     }
-    & $py -c "import fastapi, uvicorn, yt_dlp, webview" *> $null
-    if ($LASTEXITCODE -eq 0) {
+    $code = Invoke-Logged $py @("-c", "import fastapi, uvicorn, yt_dlp, webview")
+    if ($code -eq 0) {
         Write-Log "venv ready; skip package install"
         return
     }
@@ -598,12 +625,12 @@ function Ensure-Venv {
         $indexHost = ([Uri]$idx).Host
         Write-Log "try index $idx"
         if (Test-Path $uv) {
-            & $uv pip install --python $py -r $req --index-url $idx
-            if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+            $code = Invoke-Logged $uv @("pip", "install", "--python", $py, "-r", $req, "--index-url", $idx)
+            if ($code -eq 0) { $ok = $true; break }
             Write-Log "uv pip failed on $idx"
         }
-        & $py -m pip install -r $req -i $idx --trusted-host $indexHost --timeout 60 --retries 2
-        if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+        $code = Invoke-Logged $py @("-m", "pip", "install", "-r", $req, "-i", $idx, "--trusted-host", $indexHost, "--timeout", "60", "--retries", "2")
+        if ($code -eq 0) { $ok = $true; break }
         Write-Log "pip failed on $idx"
     }
     if (-not $ok) { Fail "没法安装依赖。请检查网络后再打开一次。" }
@@ -657,9 +684,10 @@ try {
     Open-DesktopWindow
     Wait-DesktopWindow
 } catch {
-    $detail = $_.Exception.Message
+    if ($script:DidFail) { exit 1 }
+    $detail = $_ | Out-String
     try { Write-Log "catch $detail" } catch {}
     try { Stop-Bootstrap } catch {}
-    Fail "没法安装运行环境。请检查网络后再打开一次。"
+    Fail $detail
 }
 exit 0
