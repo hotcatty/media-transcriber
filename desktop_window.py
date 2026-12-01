@@ -4,6 +4,8 @@ import inspect
 import json
 import os
 import sys
+import threading
+from pathlib import Path
 import time
 import urllib.error
 import urllib.request
@@ -40,7 +42,7 @@ def classify_ping(body) -> str:
 
 def _read_ping(url: str):
     try:
-        with urllib.request.urlopen(url, timeout=1.5) as resp:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=1.5) as resp:
             if getattr(resp, "status", 200) != 200:
                 return None
             raw = resp.read().decode("utf-8", "replace")
@@ -126,7 +128,8 @@ def _icon_path() -> str:
 def main() -> int:
     os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
     base = _url()
-    kind = wait_until_up(base)
+    # Windows must show a window before any network request.
+    kind = "down" if sys.platform == "win32" else wait_until_up(base)
     try:
         import webview
     except ImportError:
@@ -147,10 +150,31 @@ def main() -> int:
     if icon and "icon" in params:
         window_opts["icon"] = icon
     if kind == "down" and "html" in params:
-        webview.create_window("猫听转文字", html=_holding_html(base), **window_opts)
+        window = webview.create_window("猫听转文字", html=_holding_html(base), **window_opts)
     else:
-        webview.create_window("猫听转文字", base, **window_opts)
-    webview.start(private_mode=False)
+        window = webview.create_window("猫听转文字", base, **window_opts)
+    if sys.platform == "win32":
+        closed = threading.Event()
+
+        def on_shown():
+            marker = os.getenv("MT_WINDOW_READY_FILE")
+            if marker:
+                Path(marker).write_text(str(os.getpid()), encoding="ascii")
+
+        def load_when_ready():
+            # Readiness is checked off the GUI thread; a slow service cannot hide it.
+            while not closed.is_set():
+                if classify_ping(_read_ping(_origin() + "/api/ping")) == "ready":
+                    if not closed.is_set():
+                        window.load_url(base)
+                    return
+                closed.wait(0.5)
+
+        window.events.shown += on_shown
+        window.events.closed += closed.set
+        webview.start(load_when_ready, gui="edgechromium", private_mode=False)
+    else:
+        webview.start(private_mode=False)
     return 0
 
 

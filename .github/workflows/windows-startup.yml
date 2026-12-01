@@ -1,0 +1,33 @@
+name: Windows startup regression
+on:
+  push:
+    branches: [fix/windows-startup-20261201]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Python startup regression tests
+        run: python -m unittest backend.test_startup_update backend.test_windows_window -v
+      - name: Download complete existing Windows package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v1.3.4 --pattern MediaTranscriber-windows.zip --dir ci-package
+      - name: Windows PowerShell 5.1 and packaged GUI tests
+        shell: powershell
+        run: ./packaging/windows/test-startup.ps1
+      - name: Save Windows evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-startup-evidence
+          path: ci-evidence

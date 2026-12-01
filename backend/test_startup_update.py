@@ -526,7 +526,7 @@ class LaunchOrderTests(unittest.TestCase):
         fast = text.split("# FAST_PATH_START", 1)[1].split("# FAST_PATH_END", 1)[0]
         self.assertLess(fast.index("Start-Server"), fast.index("Open-DesktopWindow"))
         slow = text.split("# SLOW_PATH_START", 1)[1].split("# SLOW_PATH_END", 1)[0]
-        self.assertLess(slow.index("Open-DesktopWindow"), slow.index("Ensure-Uv"))
+        self.assertLess(slow.index("Open-PreparationWindow"), slow.index("Ensure-Uv"))
         self.assertIn("Test-ServerPidAlive", text)
 
     def test_mac_waits_for_the_popup_and_windows_still_auto_syncs(self):

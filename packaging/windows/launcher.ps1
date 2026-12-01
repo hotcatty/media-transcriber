@@ -2,6 +2,7 @@
 # 准备环境并打开桌面窗口。
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
+Add-Type -AssemblyName System.Net.Http
 Write-Host "正在启动猫听转文字…"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -55,7 +56,7 @@ function Copy-Diagnostics([string]$Message) {
     $lines = @(
         "猫听转文字 诊断",
         "time=$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
-        "launcher=windows-20261201b",
+        "launcher=windows-20261201c",
         "os=$([Environment]::OSVersion.VersionString)",
         "root=$Root",
         "error=$Message",
@@ -66,6 +67,14 @@ function Copy-Diagnostics([string]$Message) {
             Where-Object { $_ -notmatch '(?i)cookie|authorization|token=|password' }
     } else {
         $lines += "(no log)"
+    }
+    foreach ($name in @("server.err.log", "server.out.log", "window.err.log", "window.out.log")) {
+        $path = Join-Path $LogDir $name
+        if (Test-Path $path) {
+            $lines += "---- $name ----"
+            $lines += Get-Content $path -Tail 60 -ErrorAction SilentlyContinue |
+                Where-Object { $_ -notmatch '(?i)cookie|authorization|token=|password' }
+        }
     }
     $text = $lines -join "`r`n"
     $diag = Join-Path $LogDir "media-transcriber-diag.txt"
@@ -142,7 +151,7 @@ function Fail([string]$Message) {
     Write-Host ""
     Write-Host "启动失败：$Message"
     try { Write-Log "ERROR: $Message" } catch {}
-    try { Stop-Bootstrap } catch {}
+    try { Stop-Splash } catch {}
     try { Copy-Diagnostics $Message } catch {}
     try {
         $diag = Join-Path $LogDir "media-transcriber-diag.txt"
@@ -154,175 +163,106 @@ function Fail([string]$Message) {
     exit 1
 }
 
+# Do not use the system proxy or Invoke-WebRequest for a loopback probe.
+# Wait() bounds the whole response, including a peer that never finishes its body.
 function Test-HelperReady {
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $handler.UseProxy = $false
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds(1)
+    $client.MaxResponseContentBufferSize = 16384
+    $response = $null
     try {
-        $resp = Invoke-WebRequest -Uri "$Local/api/ping" -UseBasicParsing -TimeoutSec 1
-        $body = $resp.Content
-        if ($body -notmatch '"app"\s*:\s*"media-transcriber"') { return $false }
-        if ($body -match '"preparing"\s*:\s*true') { return $false }
-        return $true
+        $task = $client.GetAsync("$Local/api/ping")
+        if (-not $task.Wait(1500)) { return $false }
+        $response = $task.Result
+        if (-not $response.IsSuccessStatusCode) { return $false }
+        $body = $response.Content.ReadAsStringAsync().Result | ConvertFrom-Json
+        return ($body.ok -eq $true -and $body.app -eq "media-transcriber" -and $body.preparing -ne $true)
     } catch {
         return $false
+    } finally {
+        if ($response) { $response.Dispose() }
+        $client.Dispose()
+        $handler.Dispose()
     }
 }
 
 function Test-ServerPidAlive {
-    if (-not (Test-Path $PidFile)) { return $false }
-    $p = Get-Content $PidFile -ErrorAction SilentlyContinue
-    if (-not $p) { return $false }
-    return $null -ne (Get-Process -Id ([int]$p) -ErrorAction SilentlyContinue)
+    if (-not $script:ServerProcess) { return $false }
+    $script:ServerProcess.Refresh()
+    return -not $script:ServerProcess.HasExited
 }
 
-function Start-Bootstrap {
-    if (Test-HelperReady) { return }
-    $htmlPath = Join-Path $Root "waiting.html"
-    if (-not (Test-Path $htmlPath)) { return }
+# A separate native preparation window needs neither Python nor a listening port.
+# In particular, there is no HttpListener/runspace to stop before starting uvicorn.
+function Open-PreparationWindow {
+    $code = @'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$form = New-Object System.Windows.Forms.Form
+$form.Text = "猫听转文字"
+$form.Size = New-Object System.Drawing.Size(640, 280)
+$form.StartPosition = "CenterScreen"
+$label = New-Object System.Windows.Forms.Label
+$label.Dock = "Fill"
+$label.TextAlign = "MiddleCenter"
+$label.Font = New-Object System.Drawing.Font("Microsoft YaHei", 13)
+$label.Text = "正在准备本机组件…`r`n第一次启动需要几分钟，准备好后会自动进入。"
+$form.Controls.Add($label)
+[void]$form.ShowDialog()
+'@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
     try {
-        $script:BootListener = New-Object System.Net.HttpListener
-        $script:BootListener.Prefixes.Add("$Local/")
-        $script:BootListener.Start()
-    } catch {
-        Write-Log "bootstrap bind failed"
-        $script:BootListener = $null
-        return
-    }
-    $script:BootRunspace = [runspacefactory]::CreateRunspace()
-    $script:BootRunspace.Open()
-    $script:BootPS = [powershell]::Create()
-    $script:BootPS.Runspace = $script:BootRunspace
-    [void]$script:BootPS.AddScript({
-        param($Listener, $HtmlPath)
-        $html = [IO.File]::ReadAllBytes($HtmlPath)
-        $ping = [Text.Encoding]::UTF8.GetBytes('{"ok":true,"app":"media-transcriber","preparing":true}')
-        try {
-            while ($Listener.IsListening) {
-                $ctx = $Listener.GetContext()
-                $path = $ctx.Request.Url.AbsolutePath
-                $res = $ctx.Response
-                try {
-                    $origin = $ctx.Request.Headers["Origin"]
-                    if ([string]::IsNullOrWhiteSpace($origin)) { $origin = "*" }
-                    $res.Headers.Add("Access-Control-Allow-Origin", $origin)
-                    $res.Headers.Add("Access-Control-Allow-Private-Network", "true")
-                    if ($path -eq "/api/ping") {
-                        $res.ContentType = "application/json; charset=utf-8"
-                        $bytes = $ping
-                    } else {
-                        $res.ContentType = "text/html; charset=utf-8"
-                        $bytes = $html
-                    }
-                    $res.ContentLength64 = $bytes.Length
-                    $res.OutputStream.Write($bytes, 0, $bytes.Length)
-                } catch {
-                } finally {
-                    try { $res.Close() } catch {}
-                }
-            }
-        } catch {}
-    }).AddArgument($script:BootListener).AddArgument($htmlPath)
-    $script:BootAsync = $script:BootPS.BeginInvoke()
-}
-
-function Stop-Bootstrap {
-    if ($script:BootListener) {
-        try { $script:BootListener.Stop() } catch {}
-        try { $script:BootListener.Close() } catch {}
-        $script:BootListener = $null
-    }
-    if ($script:BootPS) {
-        try { $script:BootPS.Stop() } catch {}
-        try { $script:BootPS.Dispose() } catch {}
-        $script:BootPS = $null
-    }
-    if ($script:BootRunspace) {
-        try { $script:BootRunspace.Dispose() } catch {}
-        $script:BootRunspace = $null
-    }
+        $script:SplashProcess = Start-Process -FilePath (Join-Path $PSHOME "powershell.exe") -ArgumentList "-NoProfile -STA -EncodedCommand $encoded" -WindowStyle Hidden -PassThru
+    } catch { Write-Log "preparation window: $($_.Exception.Message)" }
 }
 
 function Stop-Splash {
-    $splashPidFile = Join-Path $Data "splash.pid"
-    if (-not (Test-Path $splashPidFile)) { return }
-    $p = Get-Content $splashPidFile -ErrorAction SilentlyContinue
-    Remove-Item $splashPidFile -Force -ErrorAction SilentlyContinue
-    if ($p) {
-        try { Stop-Process -Id ([int]$p) -Force -ErrorAction SilentlyContinue } catch {}
+    if ($script:SplashProcess -and -not $script:SplashProcess.HasExited) {
+        $script:SplashProcess.Kill()
     }
+    $script:SplashProcess = $null
 }
 
 function Stop-DesktopWindow {
-    $pidFile = Join-Path $Data "window.pid"
-    if (-not (Test-Path $pidFile)) { return }
-    $p = Get-Content $pidFile -ErrorAction SilentlyContinue
-    Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
-    if ($p) {
-        try { Stop-Process -Id ([int]$p) -Force -ErrorAction SilentlyContinue } catch {}
+    if ($script:WindowProcess -and -not $script:WindowProcess.HasExited) {
+        $script:WindowProcess.Kill()
     }
+    $script:WindowProcess = $null
 }
 
 function Open-DesktopWindow {
+    if ($script:WindowProcess -and -not $script:WindowProcess.HasExited) { return }
     $py = Join-Path $Data "venv\Scripts\python.exe"
-    $script = Join-Path $Data "app\desktop_window.py"
-    if (-not (Test-Path $script)) {
-        $script = Join-Path $Root "app\desktop_window.py"
-    }
-    if ((Test-Path $py) -and (Test-Path $script)) {
-        if (-not (Test-HelperReady) -and -not (Test-ServerPidAlive)) {
-            Start-Bootstrap
-            for ($i = 0; $i -lt 10; $i++) {
-                try {
-                    Invoke-WebRequest -Uri "$Local/api/ping" -UseBasicParsing -TimeoutSec 1 | Out-Null
-                    break
-                } catch {
-                    Start-Sleep -Milliseconds 200
-                }
-            }
-        }
-        Write-Log "open desktop window"
-        $proc = Start-Process -FilePath $py -ArgumentList @($script) -WorkingDirectory (Split-Path $script) -PassThru
-        Set-Content -Path (Join-Path $Data "window.pid") -Value $proc.Id
-        return
-    }
-    $splash = Join-Path $Root "desktop_splash.py"
-    if (-not (Test-Path $splash)) { $splash = Join-Path $Data "app\desktop_splash.py" }
-    if (Test-Path $splash) {
-        $spy = Get-Command python3 -ErrorAction SilentlyContinue
-        if (-not $spy) { $spy = Get-Command python -ErrorAction SilentlyContinue }
-        $pyPath = if ($spy) { [string]$spy.Source } else { "" }
-        # Windows 商店的 python.exe 是 0 字节占位，跑不了准备页，不能把它当成已安装。
-        $storeAlias = $pyPath -match '\\WindowsApps\\'
-        if ($pyPath -and -not $storeAlias) {
-            try {
-                Write-Log "open splash"
-                $proc = Start-Process -FilePath $pyPath -ArgumentList @($splash) -PassThru -ErrorAction Stop
-                Set-Content -Path (Join-Path $Data "splash.pid") -Value $proc.Id
-                return
-            } catch {
-                Write-Log "splash failed"
-            }
-        }
-    }
-    if (-not (Test-HelperReady) -and -not (Test-ServerPidAlive)) {
-        Start-Bootstrap
-        for ($i = 0; $i -lt 10; $i++) {
-            try {
-                Invoke-WebRequest -Uri "$Local/api/ping" -UseBasicParsing -TimeoutSec 1 | Out-Null
-                break
-            } catch {
-                Start-Sleep -Milliseconds 200
-            }
-        }
-    }
-    Write-Host "正在打开准备页面…"
-    try { Start-Process $Local } catch { Write-Log "open waiting page failed" }
+    $entry = Join-Path $Data "app\desktop_window.py"
+    $env:MT_WINDOW_READY_FILE = Join-Path $Data "window-ready.txt"
+    Remove-Item $env:MT_WINDOW_READY_FILE -Force -ErrorAction SilentlyContinue
+    Write-Log "open desktop window"
+    # Start-Process joins its argument array without quoting it. Quote paths explicitly.
+    $script:WindowProcess = Start-Process -FilePath $py -ArgumentList "-u `"$entry`"" -WorkingDirectory (Split-Path $entry) -WindowStyle Hidden -RedirectStandardOutput (Join-Path $LogDir "window.out.log") -RedirectStandardError (Join-Path $LogDir "window.err.log") -PassThru
+    Set-Content -Path (Join-Path $Data "window.pid") -Value $script:WindowProcess.Id
 }
 
 function Wait-DesktopWindow {
-    $pidFile = Join-Path $Data "window.pid"
-    if (-not (Test-Path $pidFile)) { return }
-    $p = Get-Content $pidFile -ErrorAction SilentlyContinue
-    if (-not $p) { return }
-    try { Wait-Process -Id ([int]$p) -ErrorAction SilentlyContinue } catch {}
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($timer.Elapsed.TotalSeconds -lt 30) {
+        $script:WindowProcess.Refresh()
+        if (Test-Path $env:MT_WINDOW_READY_FILE) {
+            Write-Host "窗口已打开，可以开始使用。"
+            Stop-Splash
+            $script:WindowProcess.WaitForExit()
+            return
+        }
+        if ($script:WindowProcess.HasExited) { break }
+        Start-Sleep -Milliseconds 200
+    }
+    $detail = Get-Content (Join-Path $LogDir "window.err.log") -Tail 20 -ErrorAction SilentlyContinue
+    Write-Log ("desktop window unavailable: " + ($detail -join " "))
+    Stop-DesktopWindow
+    Stop-Splash
+    Write-Host "桌面窗口未能打开，正在用浏览器打开转录工具。"
+    Start-Process "$Local/?desktop=1"
 }
 
 function Sync-AppDir([string]$From, [string]$To) {
@@ -542,14 +482,6 @@ function Copy-BundledApp {
     return $false
 }
 
-if (Test-HelperReady) {
-    Write-Log "already running; reopen window"
-    Stop-DesktopWindow
-    Open-DesktopWindow
-    Wait-DesktopWindow
-    exit 0
-}
-
 function Get-AppVersion([string]$ConfigPath) {
     if (-not (Test-Path $ConfigPath)) { return "" }
     foreach ($line in (Get-Content $ConfigPath -ErrorAction SilentlyContinue)) {
@@ -581,9 +513,9 @@ function Use-LocalApp {
     if (Test-Path $installed) {
         $bv = Get-AppVersion $bundledCfg
         $iv = Get-AppVersion $installedCfg
-        if (Test-VersionGt $bv $iv) {
-            Write-Log "copy newer bundled app $bv over $iv"
-            try { [void](Copy-BundledApp) } catch { Write-Log "bundle copy failed; keep installed" }
+        if ($bv -and ((Test-VersionGt $bv $iv) -or $bv -eq $iv)) {
+            Write-Log "sync bundled app $bv over $iv (including same-version repairs)"
+            [void](Copy-BundledApp)
         } else {
             Write-Log "using installed app $iv"
         }
@@ -713,26 +645,37 @@ function Ensure-Venv {
         if ($code -eq 0) { $ok = $true; break }
         Write-Log "pip failed on $idx"
     }
-    if (-not $ok) { Fail "没法安装依赖。请检查网络后再打开一次。" }
+    if (-not $ok) { Fail "依赖安装失败，具体错误见下方说明。" }
+    $code = Invoke-Logged $py @("-c", "import fastapi, uvicorn, yt_dlp, webview")
+    if ($code -ne 0) { Fail "依赖安装后仍无法加载，具体错误见下方说明。" }
 }
 
 function Start-Server {
     if (Test-HelperReady) { return }
-    Stop-Bootstrap
-    Start-Sleep -Milliseconds 200
     $py = Join-Path $Data "venv\Scripts\python.exe"
-    $app = Join-Path $Data "app"
+    $backend = Join-Path $Data "app\backend"
     Write-Log "start server"
-    $proc = Start-Process -FilePath $py -ArgumentList "start.py","--prod" -WorkingDirectory $app -WindowStyle Hidden -PassThru
-    Set-Content -Path $PidFile -Value $proc.Id
+    # Track uvicorn itself, not a parent Python process with an untracked child.
+    $script:ServerProcess = Start-Process -FilePath $py -ArgumentList "-u -m uvicorn main:app --host 127.0.0.1 --port $Port --workers 1" -WorkingDirectory $backend -WindowStyle Hidden -RedirectStandardOutput (Join-Path $LogDir "server.out.log") -RedirectStandardError (Join-Path $LogDir "server.err.log") -PassThru
+    Set-Content -Path $PidFile -Value $script:ServerProcess.Id
 }
 
 function Wait-Ready {
-    for ($i = 0; $i -lt 90; $i++) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $nextProgress = 10
+    while ($timer.Elapsed.TotalSeconds -lt 90) {
         if (Test-HelperReady) { return }
-        Start-Sleep -Seconds 1
+        if (-not (Test-ServerPidAlive)) {
+            $detail = Get-Content (Join-Path $LogDir "server.err.log") -Tail 30 -ErrorAction SilentlyContinue
+            throw ("本机服务已退出。`r`n" + ($detail -join "`r`n"))
+        }
+        if ($timer.Elapsed.TotalSeconds -ge $nextProgress) {
+            Write-Host "正在等待本机服务启动（已等待 $nextProgress 秒）…"
+            $nextProgress += 10
+        }
+        Start-Sleep -Milliseconds 500
     }
-    Write-Log "server still starting after 90s; leaving the window open"
+    throw "本机服务在 90 秒内没有就绪。具体错误见下方说明；如果旧的启动窗口仍开着，请先关闭旧窗口再重试。"
 }
 
 try {
@@ -741,14 +684,14 @@ try {
     if (Test-DepsReady) {
         # FAST_PATH_START: installed copy, no GitHub, then the usable window.
         Write-Log "start from installed copy"
+        Write-Host "正在打开窗口…"
         Start-Server
         Open-DesktopWindow
-        Wait-Ready
         # FAST_PATH_END
     } else {
-        # SLOW_PATH_START: show a window before any first-run download.
-        Write-Log "first-run setup; show window before downloads"
-        Open-DesktopWindow
+        # SLOW_PATH_START: preparation UI does not occupy the application port.
+        Write-Log "first-run setup"
+        Open-PreparationWindow
         Write-Host "正在准备运行环境…"
         Ensure-Uv
         Write-Host "正在安装依赖…"
@@ -757,18 +700,19 @@ try {
         Ensure-Ffmpeg
         Write-Host "正在打开窗口…"
         Start-Server
-        Wait-Ready
+        Open-DesktopWindow
         # SLOW_PATH_END
     }
-    Write-Log "launch ok"
+    Wait-Ready
+    Write-Log "server ready"
+    Write-Host "本机服务已就绪。"
     Stop-Splash
-    Open-DesktopWindow
     Wait-DesktopWindow
 } catch {
     if ($script:DidFail) { exit 1 }
     $detail = $_ | Out-String
     try { Write-Log "catch $detail" } catch {}
-    try { Stop-Bootstrap } catch {}
+    try { Stop-Splash; Stop-DesktopWindow } catch {}
     Fail $detail
 }
 exit 0
