@@ -11,6 +11,9 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class WindowProbe {
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr handle);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr handle, out Rect rect);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr handle, out uint pid);
 }
@@ -177,6 +180,13 @@ try {
     $nativePid = [int](Get-Content $env:MT_WINDOW_READY_FILE)
     $native = Get-Process -Id $nativePid
     Assert (-not $native.HasExited) 'native GUI remains alive after preparation window closes'
+    $handle = $native.MainWindowHandle
+    Assert ($handle -ne [IntPtr]::Zero -and [WindowProbe]::IsWindowVisible($handle)) 'native GUI window is actually visible'
+    $rect = New-Object WindowProbe+Rect
+    [void][WindowProbe]::GetWindowRect($handle, [ref]$rect)
+    $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+    Assert ($rect.Right -gt $screen.Left -and $rect.Left -lt $screen.Right -and $rect.Bottom -gt $screen.Top -and $rect.Top -lt $screen.Bottom) 'native GUI is on screen'
+    Write-Host ("Window bounds: " + ($rect | Out-String))
     $foregroundPid = [uint32]0
     [void][WindowProbe]::GetWindowThreadProcessId([WindowProbe]::GetForegroundWindow(), [ref]$foregroundPid)
     Assert ($foregroundPid -eq $nativePid) 'native GUI is in foreground after first-run setup'

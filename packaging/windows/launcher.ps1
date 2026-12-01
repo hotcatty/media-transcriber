@@ -234,13 +234,16 @@ function Stop-DesktopWindow {
 
 function Open-DesktopWindow {
     if ($script:WindowProcess -and -not $script:WindowProcess.HasExited) { return }
-    $py = Join-Path $Data "venv\Scripts\python.exe"
+    # Use pythonw to avoid an extra console, without hiding the native GUI.
+    # SW_HIDE can also hide the first WinForms window with managed Python builds.
+    $py = Join-Path $Data "venv\Scripts\pythonw.exe"
+    if (-not (Test-Path $py)) { $py = Join-Path $Data "venv\Scripts\python.exe" }
     $entry = Join-Path $Data "app\desktop_window.py"
     $env:MT_WINDOW_READY_FILE = Join-Path $Data "window-ready.txt"
     Remove-Item $env:MT_WINDOW_READY_FILE -Force -ErrorAction SilentlyContinue
     Write-Log "open desktop window"
     # Start-Process joins its argument array without quoting it. Quote paths explicitly.
-    $script:WindowProcess = Start-Process -FilePath $py -ArgumentList "-u `"$entry`"" -WorkingDirectory (Split-Path $entry) -WindowStyle Hidden -RedirectStandardOutput (Join-Path $LogDir "window.out.log") -RedirectStandardError (Join-Path $LogDir "window.err.log") -PassThru
+    $script:WindowProcess = Start-Process -FilePath $py -ArgumentList "-u `"$entry`"" -WorkingDirectory (Split-Path $entry) -RedirectStandardOutput (Join-Path $LogDir "window.out.log") -RedirectStandardError (Join-Path $LogDir "window.err.log") -PassThru
     Set-Content -Path (Join-Path $Data "window.pid") -Value $script:WindowProcess.Id
 }
 
