@@ -7,6 +7,14 @@ if ($PSVersionTable.PSVersion.Major -ne 5) { throw 'Must test Windows PowerShell
 Add-Type -AssemblyName System.Net.Http
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class WindowProbe {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr handle, out uint pid);
+}
+'@
 
 $tokens = $null
 $errors = $null
@@ -166,6 +174,12 @@ try {
     Assert $ready 'complete start.bat slow path opens native window and backend'
     Assert ((Get-Content $Log -Raw) -match 'first-run setup') 'start.bat actually exercised setup path'
     Start-Sleep -Seconds 4
+    $nativePid = [int](Get-Content $env:MT_WINDOW_READY_FILE)
+    $native = Get-Process -Id $nativePid
+    Assert (-not $native.HasExited) 'native GUI remains alive after preparation window closes'
+    $foregroundPid = [uint32]0
+    [void][WindowProbe]::GetWindowThreadProcessId([WindowProbe]::GetForegroundWindow(), [ref]$foregroundPid)
+    Assert ($foregroundPid -eq $nativePid) 'native GUI is in foreground after first-run setup'
     $bounds = [Windows.Forms.Screen]::PrimaryScreen.Bounds
     $bitmap = New-Object Drawing.Bitmap($bounds.Width, $bounds.Height)
     $graphics = [Drawing.Graphics]::FromImage($bitmap)

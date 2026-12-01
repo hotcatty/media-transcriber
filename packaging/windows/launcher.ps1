@@ -698,6 +698,9 @@ try {
         Ensure-Venv
         Write-Host "正在准备音频组件…"
         Ensure-Ffmpeg
+        # Close the preparation form before creating the main window; killing it
+        # afterwards can reactivate the console and hide the new window behind it.
+        Stop-Splash
         Write-Host "正在打开窗口…"
         Start-Server
         Open-DesktopWindow
