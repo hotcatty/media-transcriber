@@ -1,6 +1,7 @@
 ﻿# 猫听转文字 · Windows 本机应用
 # 准备环境并打开桌面窗口。
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 Write-Host "正在启动猫听转文字…"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -54,7 +55,7 @@ function Copy-Diagnostics([string]$Message) {
     $lines = @(
         "猫听转文字 诊断",
         "time=$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
-        "launcher=windows-20261201a",
+        "launcher=windows-20261201b",
         "os=$([Environment]::OSVersion.VersionString)",
         "root=$Root",
         "error=$Message",
@@ -349,6 +350,7 @@ function Register-Protocol {
 }
 
 function Fetch-Url([string]$Dest, [string[]]$Urls) {
+    $ProgressPreference = "SilentlyContinue"
     foreach ($url in $Urls) {
         if ([string]::IsNullOrWhiteSpace($url)) { continue }
         Write-Log "fetch $url"
@@ -422,35 +424,113 @@ function Ensure-Uv {
     if (-not (Test-Path $dest)) { Fail "运行环境下载后无法使用。" }
 }
 
+function Get-CurlExe {
+    $sys = Join-Path $env:SystemRoot "System32\curl.exe"
+    if (Test-Path $sys) { return $sys }
+    $cmd = Get-Command -Name "curl.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+function Test-GzipFile([string]$Path) {
+    if (-not (Test-Path $Path)) { return $false }
+    $item = Get-Item $Path
+    if ($item.Length -lt 10) { return $false }
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        $b0 = $fs.ReadByte()
+        $b1 = $fs.ReadByte()
+        return ($b0 -eq 0x1f -and $b1 -eq 0x8b)
+    } finally {
+        $fs.Close()
+    }
+}
+
+function Fetch-Curl([string]$Dest, [string]$GitHubUrl) {
+    $ProgressPreference = "SilentlyContinue"
+    $urls = @(
+        "https://ghfast.top/$GitHubUrl",
+        "https://ghproxy.net/$GitHubUrl",
+        $GitHubUrl
+    )
+    $curl = Get-CurlExe
+    if (-not $curl) { Write-Host "本机没有 curl.exe，改用系统下载。" }
+    for ($i = 0; $i -lt $urls.Count; $i++) {
+        $url = $urls[$i]
+        Write-Host "正在下载 $url"
+        Write-Log "fetch $url"
+        if (Test-Path $Dest) { Remove-Item $Dest -Force -ErrorAction SilentlyContinue }
+        $ok = $false
+        if ($curl) {
+            $code = Invoke-Logged $curl @(
+                "--fail", "--location", "--silent", "--show-error",
+                "--connect-timeout", "20", "--max-time", "180",
+                "--retry", "1",
+                "-o", $Dest, $url
+            )
+            if ($code -eq 0 -and (Test-GzipFile $Dest)) { $ok = $true }
+        } else {
+            try {
+                Invoke-WebRequest -Uri $url -OutFile $Dest -UseBasicParsing -TimeoutSec 180
+                if (Test-GzipFile $Dest) { $ok = $true }
+            } catch {
+                Write-Log "webrequest failed: $($_.Exception.Message)"
+            }
+        }
+        if ($ok) { return $true }
+        if (Test-Path $Dest) { Remove-Item $Dest -Force -ErrorAction SilentlyContinue }
+        if ($i -lt ($urls.Count - 1)) { Write-Host "这个地址没下完，换下一个…" }
+    }
+    return $false
+}
+
+function Expand-Gzip([string]$Src, [string]$Dest) {
+    Add-Type -AssemblyName System.IO.Compression | Out-Null
+    $fs = [System.IO.File]::OpenRead($Src)
+    try {
+        $gz = New-Object System.IO.Compression.GzipStream($fs, [System.IO.Compression.CompressionMode]::Decompress)
+        try {
+            $out = [System.IO.File]::Create($Dest)
+            try { $gz.CopyTo($out) } finally { $out.Close() }
+        } finally { $gz.Close() }
+    } finally { $fs.Close() }
+}
+
 function Ensure-Ffmpeg {
     $ff = Join-Path $Data "bin\ffmpeg.exe"
     $fp = Join-Path $Data "bin\ffprobe.exe"
-    if ((Test-Path $ff) -and (Test-Path $fp)) { return }
-    $bff = Join-Path $Root "bin\ffmpeg.exe"
-    $bfp = Join-Path $Root "bin\ffprobe.exe"
-    if ((Test-Path $bff) -and (Test-Path $bfp)) {
-        Copy-Item $bff $ff -Force
-        Copy-Item $bfp $fp -Force
+    if ((Test-Path $ff) -and (Test-Path $fp)) {
+        Write-Host "音频组件已就绪。"
         return
     }
+    $bff = Join-Path $Root "bin\ffmpeg.exe"
+    $bfp = Join-Path $Root "bin\ffprobe.exe"
+    if (Test-Path $bff) { Copy-Item $bff $ff -Force }
+    if (Test-Path $bfp) { Copy-Item $bfp $fp -Force }
+    $missing = @()
+    if (-not (Test-Path $ff)) { $missing += "ffmpeg.exe" }
+    if (-not (Test-Path $fp)) { $missing += "ffprobe.exe" }
+    if ($missing.Count -eq 0) {
+        Write-Log "copied bundled ffmpeg"
+        Write-Host "音频组件已复制完成。"
+        return
+    }
+    Write-Host ("安装包里缺少 " + ($missing -join "、"))
+    Write-Log ("bundled ffmpeg missing: " + ($missing -join ","))
     $tag = "b6.1.1"
-    $ffgz = Join-Path $Data "bin\ffmpeg.gz"
-    $fpgz = Join-Path $Data "bin\ffprobe.gz"
-    if (-not (GitHub-Fetch $ffgz "https://github.com/eugeneware/ffmpeg-static/releases/download/$tag/ffmpeg-win32-x64.gz")) {
-        Fail "没法下载音频组件。请检查网络后再打开一次。"
+    foreach ($name in @("ffmpeg", "ffprobe")) {
+        $dest = Join-Path $Data "bin\$name.exe"
+        if (Test-Path $dest) { continue }
+        $gz = Join-Path $Data "bin\$name.gz"
+        $url = "https://github.com/eugeneware/ffmpeg-static/releases/download/$tag/$name-win32-x64.gz"
+        if (-not (Fetch-Curl $gz $url)) {
+            Fail "没法下载音频组件。请检查网络后再打开一次。"
+        }
+        Expand-Gzip $gz $dest
+        Remove-Item $gz -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path $dest)) { Fail "音频组件下载后无法使用。" }
     }
-    if (-not (GitHub-Fetch $fpgz "https://github.com/eugeneware/ffmpeg-static/releases/download/$tag/ffprobe-win32-x64.gz")) {
-        Fail "没法下载音频组件。请检查网络后再打开一次。"
-    }
-    Add-Type -AssemblyName System.IO.Compression | Out-Null
-    foreach ($pair in @(@($ffgz, $ff), @($fpgz, $fp))) {
-        $fs = [System.IO.File]::OpenRead($pair[0])
-        $gz = New-Object System.IO.Compression.GzipStream($fs, [System.IO.Compression.CompressionMode]::Decompress)
-        $out = [System.IO.File]::Create($pair[1])
-        $gz.CopyTo($out)
-        $out.Close(); $gz.Close(); $fs.Close()
-    }
-    Remove-Item $ffgz, $fpgz -Force -ErrorAction SilentlyContinue
+    Write-Host "音频组件已下载完成。"
 }
 
 function Copy-BundledApp {
@@ -675,6 +755,7 @@ try {
         Ensure-Venv
         Write-Host "正在准备音频组件…"
         Ensure-Ffmpeg
+        Write-Host "正在打开窗口…"
         Start-Server
         Wait-Ready
         # SLOW_PATH_END
