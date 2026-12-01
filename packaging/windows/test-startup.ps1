@@ -144,6 +144,12 @@ Assert ($timer.Elapsed.TotalSeconds -lt 10) 'server crash fails promptly'
 Move-Item (Join-Path $backend 'main.original.py') (Join-Path $backend 'main.py') -Force
 Remove-Item (Join-Path $Data 'bin\ff*.exe') -Force
 Remove-Item $env:MT_WINDOW_READY_FILE -Force -ErrorAction SilentlyContinue
+# Hosted runners also have ffmpeg on PATH; exclude those directories so this
+# actually enters the setup path instead of accidentally passing the fast path.
+$oldPath = $env:PATH
+$audioDirs = @(Get-Command ffmpeg, ffprobe -ErrorAction SilentlyContinue | ForEach-Object { Split-Path $_.Source })
+$env:PATH = (($env:PATH -split ';') | Where-Object { $_.TrimEnd('\') -notin $audioDirs }) -join ';'
+Assert (-not (Test-DepsReady)) 'fixture requires setup before start.bat'
 $oldLocalAppData = $env:LOCALAPPDATA
 $env:LOCALAPPDATA = $testRoot
 $bat = Join-Path $Root 'start.bat'
@@ -157,6 +163,7 @@ try {
         Start-Sleep -Seconds 1
     }
     Assert $ready 'complete start.bat slow path opens native window and backend'
+    Assert ((Get-Content $Log -Raw) -match 'first-run setup') 'start.bat actually exercised setup path'
     Start-Sleep -Seconds 4
     $bounds = [Windows.Forms.Screen]::PrimaryScreen.Bounds
     $bitmap = New-Object Drawing.Bitmap($bounds.Width, $bounds.Height)
@@ -167,6 +174,7 @@ try {
     $bitmap.Dispose()
 } finally {
     $env:LOCALAPPDATA = $oldLocalAppData
+    $env:PATH = $oldPath
     foreach ($name in @('server.pid', 'window.pid')) {
         $file = Join-Path $Data $name
         if (Test-Path $file) { Stop-Process -Id ([int](Get-Content $file)) -Force -ErrorAction SilentlyContinue }
@@ -174,4 +182,15 @@ try {
     Stop-Process -Id $launcher.Id -Force -ErrorAction SilentlyContinue
     Copy-Item (Join-Path $LogDir '*') $evidence -Force
 }
+# A dead GUI process must open the usable browser UI without waiting indefinitely.
+Set-Content (Join-Path $Data 'app\desktop_window.py') 'raise RuntimeError("regression sentinel GUI crash")'
+Open-DesktopWindow
+$script:BrowserOpened = ''
+function Start-Process { param($FilePath) $script:BrowserOpened = $FilePath }
+try {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    Wait-DesktopWindow
+    Assert ($script:BrowserOpened -eq "$Local/?desktop=1") 'failed GUI opens browser fallback'
+    Assert ($timer.Elapsed.TotalSeconds -lt 5) 'failed GUI fallback is prompt'
+} finally { Remove-Item Function:Start-Process }
 Stop-Transcript
