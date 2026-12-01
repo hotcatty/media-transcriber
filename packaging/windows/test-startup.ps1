@@ -23,6 +23,9 @@ function Assert($condition, $message) {
     Write-Host "PASS: $message"
 }
 
+Assert (Test-VersionGt '1.10.0' '1.9.0') 'Windows numeric version ordering'
+Assert (-not (Test-VersionGt '1.3.4' '1.3.4')) 'Windows equal version comparison'
+
 $testRoot = Join-Path $env:RUNNER_TEMP '猫听 startup space'
 $Data = Join-Path $testRoot 'media-transcriber'
 $LogDir = Join-Path $Data 'logs'

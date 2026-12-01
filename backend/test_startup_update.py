@@ -201,8 +201,8 @@ class WindowTests(unittest.TestCase):
         port = httpd.server_address[1]
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
-        self.addCleanup(httpd.shutdown)
         self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
         os.environ["MT_HOST"] = "127.0.0.1"
         os.environ["MT_PORT"] = str(port)
         started = time.time()
@@ -227,8 +227,8 @@ class WindowTests(unittest.TestCase):
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         port = httpd.server_address[1]
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        self.addCleanup(httpd.shutdown)
         self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
         os.environ["MT_HOST"] = "127.0.0.1"
         os.environ["MT_PORT"] = str(port)
         self.assertEqual(desktop_window.wait_until_up("", seconds=5), "ready")
@@ -506,6 +506,7 @@ class LaunchOrderTests(unittest.TestCase):
         self.assertLess(cold.index("use_local_app"), cold.index("# FAST_PATH_START"))
         self.assertIn("! helper_ready && ! server_pid_alive", text)
 
+    @unittest.skipIf(sys.platform == "win32", "macOS Bash launcher; Windows version comparison is tested in PowerShell")
     def test_version_compare(self):
         def newer(a, b):
             proc = subprocess.run(
