@@ -1,0 +1,94 @@
+name: Publish verified Windows package
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful Windows startup regression run ID
+        required: true
+        type: string
+      package_sha256:
+        description: SHA-256 printed by the successful Windows test
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: publish-windows-v1.3.4
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Verify source test run
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          PACKAGE_SHA256: ${{ inputs.package_sha256 }}
+        run: |
+          python3 - <<'PYCODE'
+          import json, os, re, subprocess
+          run_id = os.environ['RUN_ID']
+          assert re.fullmatch(r'[0-9]+', run_id), 'Invalid run ID'
+          assert re.fullmatch(r'[0-9a-f]{64}', os.environ['PACKAGE_SHA256']), 'Invalid digest'
+          repo = os.environ['GITHUB_REPOSITORY']
+          run = json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}/actions/runs/{run_id}']))
+          assert run['repository']['full_name'] == repo
+          assert run['path'] == '.github/workflows/windows-startup.yml'
+          assert run['status'] == 'completed' and run['conclusion'] == 'success'
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write(f"sha={run['head_sha']}\n")
+          print('Verified successful Windows test:', run['html_url'])
+          PYCODE
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-repaired-package
+          path: verified-package
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify exact tested package and embedded source
+        env:
+          PACKAGE_SHA256: ${{ inputs.package_sha256 }}
+        run: |
+          python3 - <<'PYCODE'
+          import hashlib, os, pathlib, zipfile
+          path = pathlib.Path('verified-package/MediaTranscriber-windows.zip')
+          digest = hashlib.sha256(path.read_bytes()).hexdigest()
+          assert digest == os.environ['PACKAGE_SHA256'], 'Package digest mismatch'
+          with zipfile.ZipFile(path) as archive:
+              assert archive.testzip() is None
+              entries = {name.replace(chr(92), '/'): name for name in archive.namelist()}
+              for name in entries:
+                  assert name.startswith('media-transcriber/') and '..' not in name.split('/')
+              for packed, source in [('launcher.ps1', 'packaging/windows/launcher.ps1'), ('app/desktop_window.py', 'desktop_window.py'), ('start.bat', 'packaging/windows/start.bat')]:
+                  assert archive.read(entries['media-transcriber/' + packed]) == pathlib.Path(source).read_bytes(), packed + ' source mismatch'
+              python_exes = [name for name in entries if name.startswith('media-transcriber/python/') and name.endswith('/python.exe')]
+              assert python_exes, 'Missing bundled Python'
+              assert all(archive.read(entries[name])[:2] == b'MZ' for name in python_exes)
+              assert not any('/venv/' in name or '/venv-backup-' in name or '/logs/' in name for name in entries)
+          print(f'Validated ZIP: {path.stat().st_size} bytes, SHA-256 {digest}')
+          PYCODE
+      - name: Replace Windows release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload v1.3.4 verified-package/MediaTranscriber-windows.zip --clobber
+      - name: Verify uploaded asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_SHA256: ${{ inputs.package_sha256 }}
+        run: |
+          python3 - <<'PYCODE'
+          import json, os, pathlib, subprocess
+          repo = os.environ['GITHUB_REPOSITORY']
+          release = json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}/releases/tags/v1.3.4']))
+          asset = next(a for a in release['assets'] if a['name'] == 'MediaTranscriber-windows.zip')
+          assert asset['state'] == 'uploaded'
+          assert asset['size'] == pathlib.Path('verified-package/MediaTranscriber-windows.zip').stat().st_size
+          assert asset['digest'] == 'sha256:' + os.environ['PACKAGE_SHA256']
+          print('Published and verified:', asset['browser_download_url'])
+          PYCODE
