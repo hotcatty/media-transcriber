@@ -4,6 +4,10 @@ $evidence = Join-Path $repo 'ci-evidence'
 $releaseDir = Join-Path $repo 'ci-release'
 New-Item -ItemType Directory -Force $evidence, $releaseDir | Out-Null
 Start-Transcript -Path (Join-Path $evidence 'runtime-repair.txt')
+trap {
+    if ($Log -and (Test-Path $Log)) { Copy-Item $Log (Join-Path $evidence 'runtime-fixture.log') -Force }
+    throw
+}
 Add-Type -AssemblyName System.Net.Http
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Add-Type -AssemblyName System.Windows.Forms
@@ -91,7 +95,7 @@ $Local = "http://127.0.0.1:$Port"
 $env:MT_HOST = '127.0.0.1'
 $env:MT_PORT = $Port
 $env:PYTHONIOENCODING = 'utf-8'
-New-Item -ItemType Directory -Force $LogDir, (Join-Path $Data 'temp') | Out-Null
+New-Item -ItemType Directory -Force $LogDir, (Join-Path $Data 'temp'), (Join-Path $Data 'bin') | Out-Null
 Set-Content (Join-Path $Data 'cookies.txt') 'test-only-cookie-sentinel'
 Set-Content (Join-Path $Data 'temp\transcript-sentinel.txt') 'test-only-transcript-sentinel'
 $cookieHash = (Get-FileHash (Join-Path $Data 'cookies.txt')).Hash
