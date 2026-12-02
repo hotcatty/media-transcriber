@@ -56,7 +56,7 @@ function Copy-Diagnostics([string]$Message) {
     $lines = @(
         "猫听转文字 诊断",
         "time=$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
-        "launcher=windows-20261201c",
+        "launcher=windows-20261202a",
         "os=$([Environment]::OSVersion.VersionString)",
         "root=$Root",
         "error=$Message",
@@ -330,13 +330,9 @@ Remove-Item Env:PIP_INDEX_URL -ErrorAction SilentlyContinue
 if (-not $env:UV_PYTHON_INSTALL_MIRROR) {
     $env:UV_PYTHON_INSTALL_MIRROR = "https://cdn.npmmirror.com/binaries/python-build-standalone"
 }
-$bundledPython = Join-Path $Root "python"
-$hasBundledPython = (Test-Path $bundledPython) -and (@(Get-ChildItem $bundledPython -Recurse -File -ErrorAction SilentlyContinue).Count -gt 0)
-if ($hasBundledPython) {
-    $env:UV_PYTHON_INSTALL_DIR = $bundledPython
-} else {
-    $env:UV_PYTHON_INSTALL_DIR = Join-Path $Data "python"
-}
+# A venv records an absolute path to its base Python. Never keep that base
+# inside the downloaded zip directory, which users routinely move or delete.
+$env:UV_PYTHON_INSTALL_DIR = Join-Path $Data "python"
 $env:Path = "$(Join-Path $Data 'bin');$(Join-Path $Root 'bin');$env:Path"
 
 Write-Log "launch begin"
@@ -589,36 +585,66 @@ function Find-BundledPython {
     return $null
 }
 
+function Test-PythonWorks([string]$Python) {
+    if (-not (Test-Path -LiteralPath $Python)) { return $false }
+    # The Windows venv redirector can exist while its base Python is gone.
+    return (Invoke-Logged $Python @("-c", "import sys, encodings; print(sys.executable)")) -eq 0
+}
+
+function Install-BundledPython {
+    $source = Find-BundledPython
+    if (-not $source) { return $null }
+    $sourceDir = Split-Path -Parent $source
+    $name = Split-Path -Leaf $sourceDir
+    $destDir = Join-Path (Join-Path $Data "python") $name
+    $dest = Join-Path $destDir "python.exe"
+    if (Test-PythonWorks $dest) { return $dest }
+    Write-Host "正在保存本机运行组件…"
+    Write-Log "copy bundled Python to persistent directory $destDir"
+    New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+    $code = Invoke-Logged "robocopy.exe" @($sourceDir, $destDir, "/E", "/R:1", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS", "/nc", "/ns", "/np")
+    if ($code -ge 8 -or -not (Test-PythonWorks $dest)) {
+        throw "安装包中的 Python 无法复制或运行，具体错误见下方说明。"
+    }
+    return $dest
+}
+
 function Ensure-Venv {
     $uv = Join-Path $Data "bin\uv.exe"
-    $py = Join-Path $Data "venv\Scripts\python.exe"
-    if ((Test-Path (Join-Path $Data "venv")) -and -not (Test-Path $py)) {
-        Remove-Item (Join-Path $Data "venv") -Recurse -Force -ErrorAction SilentlyContinue
+    $venv = Join-Path $Data "venv"
+    $py = Join-Path $venv "Scripts\python.exe"
+    $env:UV_PYTHON_INSTALL_DIR = Join-Path $Data "python"
+    if ((Test-Path -LiteralPath $venv) -and -not (Test-PythonWorks $py)) {
+        Write-Host "检测到旧运行环境已失效，正在自动修复…"
+        # Keep the old environment for diagnosis. User data is outside this folder.
+        $backup = Join-Path $Data ("venv-backup-" + (Get-Date -Format "yyyyMMddHHmmss") + "-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+        Write-Log "repair broken venv; preserve previous environment at $backup"
+        Move-Item -LiteralPath $venv -Destination $backup -ErrorAction Stop
     }
-    if (-not (Test-Path $py)) {
+    if (-not (Test-Path -LiteralPath $py)) {
         Write-Log "create venv"
-        $bundledPy = Find-BundledPython
+        $bundledPy = Install-BundledPython
         if ($bundledPy) {
-            Write-Log "using bundled python $bundledPy"
+            Write-Log "using persistent bundled python $bundledPy"
             Unblock-File -Path $bundledPy -ErrorAction SilentlyContinue
-            $code = Invoke-Logged $uv @("venv", (Join-Path $Data "venv"), "--python", $bundledPy)
-            if ($code -ne 0 -or -not (Test-Path $py)) {
-                $code = Invoke-Logged $bundledPy @("-m", "venv", (Join-Path $Data "venv"))
+            $code = Invoke-Logged $uv @("venv", $venv, "--python", $bundledPy)
+            if ($code -ne 0 -or -not (Test-PythonWorks $py)) {
+                $code = Invoke-Logged $bundledPy @("-m", "venv", $venv)
             }
-            if (-not (Test-Path $py)) { Fail "没法创建运行环境。" }
+            if (-not (Test-PythonWorks $py)) { Fail "新建的运行环境无法启动，具体错误见下方说明。" }
         } else {
-            Write-Log "no bundled python, try uv install"
+            Write-Log "no bundled python, try uv install in persistent directory"
             $ok = $false
             foreach ($ver in @("3.12", "3.11")) {
                 $code = Invoke-Logged $uv @("python", "install", $ver)
                 if ($code -ne 0) { continue }
-                $code = Invoke-Logged $uv @("venv", (Join-Path $Data "venv"), "--python", $ver)
-                if ($code -eq 0 -and (Test-Path $py)) {
+                $code = Invoke-Logged $uv @("venv", $venv, "--python", $ver, "--managed-python")
+                if ($code -eq 0 -and (Test-PythonWorks $py)) {
                     $ok = $true
                     break
                 }
             }
-            if (-not $ok) { Fail "没法准备 Python。请删掉旧文件后重新下载再打开。" }
+            if (-not $ok) { Fail "没法创建可用的 Python 运行环境，具体错误见下方说明。" }
         }
     }
     $code = Invoke-Logged $py @("-c", "import fastapi, uvicorn, yt_dlp, webview")

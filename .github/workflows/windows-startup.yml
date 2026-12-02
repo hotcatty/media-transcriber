@@ -25,6 +25,15 @@ jobs:
       - name: Windows PowerShell 5.1 and packaged GUI tests
         shell: powershell
         run: ./packaging/windows/test-startup.ps1
+      - name: Repair moved Python runtime and package release
+        shell: powershell
+        run: ./packaging/windows/test-runtime-repair.ps1
+      - name: Save tested Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-repaired-package
+          path: ci-release/MediaTranscriber-windows.zip
+          compression-level: 0
       - name: Save Windows evidence
         if: always()
         uses: actions/upload-artifact@v4
