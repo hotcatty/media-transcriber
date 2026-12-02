@@ -66,11 +66,18 @@ jobs:
               for name in entries:
                   assert name.startswith('media-transcriber/') and '..' not in name.split('/')
               for packed, source in [('launcher.ps1', 'packaging/windows/launcher.ps1'), ('app/desktop_window.py', 'desktop_window.py'), ('start.bat', 'packaging/windows/start.bat')]:
-                  assert archive.read(entries['media-transcriber/' + packed]) == pathlib.Path(source).read_bytes(), packed + ' source mismatch'
+                  content = archive.read(entries['media-transcriber/' + packed])
+                  expected = pathlib.Path(source).read_bytes()
+                  # Git on Windows checks text out with CRLF; compare the actual code.
+                  assert content.replace(b'\r\n', b'\n') == expected.replace(b'\r\n', b'\n'), packed + ' source mismatch'
+                  if packed == 'start.bat':
+                      content.decode('ascii')
+                      assert b'\r\n' in content, 'Batch file requires Windows line endings'
               python_exes = [name for name in entries if name.startswith('media-transcriber/python/') and name.endswith('/python.exe')]
               assert python_exes, 'Missing bundled Python'
               assert all(archive.read(entries[name])[:2] == b'MZ' for name in python_exes)
-              assert not any('/venv/' in name or '/venv-backup-' in name or '/logs/' in name for name in entries)
+              forbidden = ('media-transcriber/venv/', 'media-transcriber/venv-backup-', 'media-transcriber/logs/', 'media-transcriber/app/venv/', 'media-transcriber/app/logs/')
+              assert not any(name.startswith(forbidden) for name in entries), 'Unexpected user environment in package'
           print(f'Validated ZIP: {path.stat().st_size} bytes, SHA-256 {digest}')
           PYCODE
       - name: Replace Windows release asset
