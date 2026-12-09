@@ -58,7 +58,7 @@ PORT="${MT_PORT:-8766}"
 LOCAL="http://127.0.0.1:${PORT}"
 ARCH="$(uname -m)"
 LOCK="$DATA/launcher.lock"
-LAUNCHER_VER="20261113a"
+LAUNCHER_VER="20261209a"
 
 mkdir -p "$DATA/bin" "$DATA/app" "$DATA/python" "$LOG_DIR"
 # Keep stdout free so $(...) helpers can return a path. All logs go to the file.
@@ -724,6 +724,44 @@ apply_staged_update() {
   return 0
 }
 
+install_shipped_launcher() {
+  # Local files only. The Dock app runs Contents/MacOS/launcher.bash, which an
+  # update of Application Support does not replace. Swap the inode so the
+  # script already running keeps reading its old file, and the next open
+  # uses the shipped one. Never touches the network.
+  local dest="$HERE/launcher.bash"
+  case "$HERE" in
+    */Contents/MacOS) ;;
+    *) return 0 ;;
+  esac
+  [[ -f "$dest" ]] || return 0
+  local cand="" c
+  for c in \
+      "$DATA/pending-update/tree/packaging/macos/Transcriber.app/Contents/MacOS/launcher" \
+      "$DATA/app/packaging/macos/Transcriber.app/Contents/MacOS/launcher"
+  do
+    [[ -f "$c" ]] || continue
+    cand="$c"
+    break
+  done
+  [[ -n "$cand" ]] || return 0
+  grep -q 'FAST_PATH_START' "$cand" || return 0
+  if cmp -s "$cand" "$dest"; then
+    return 0
+  fi
+  local tmp="$dest.new"
+  cp "$cand" "$tmp" || return 0
+  chmod +x "$tmp" 2>/dev/null || true
+  xattr -d com.apple.quarantine "$tmp" 2>/dev/null || true
+  mv "$dest" "$dest.prev" 2>/dev/null || true
+  if ! mv "$tmp" "$dest"; then
+    mv "$dest.prev" "$dest" 2>/dev/null || true
+    return 0
+  fi
+  rm -f "$dest.prev"
+  log "installed shipped launcher for the next open"
+}
+
 deps_ready() {
   [[ -x "$DATA/venv/bin/python" ]] || return 1
   "$DATA/venv/bin/python" -c 'import fastapi, uvicorn, yt_dlp, webview' >/dev/null 2>&1 || return 1
@@ -865,12 +903,14 @@ relocate_if_translocated
 if helper_ready; then
   log "already running scheme=$SCHEME_LAUNCH; reopen window"
   open_desktop_window force
+  install_shipped_launcher
   wait_desktop_window
   exit 0
 fi
 acquire_launch_lock
 use_local_app
 apply_staged_update
+install_shipped_launcher
 if deps_ready; then
   # FAST_PATH_START: installed copy, no GitHub, then the usable window.
   log "start from installed copy"

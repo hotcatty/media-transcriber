@@ -504,7 +504,13 @@ class LaunchOrderTests(unittest.TestCase):
         slow = cold.split("# SLOW_PATH_START", 1)[1].split("# SLOW_PATH_END", 1)[0]
         self.assertLess(slow.index("open_desktop_window"), slow.index("ensure_uv"))
         self.assertLess(cold.index("use_local_app"), cold.index("# FAST_PATH_START"))
+        self.assertLess(cold.index("apply_staged_update"), cold.index("install_shipped_launcher"))
+        self.assertLess(cold.index("install_shipped_launcher"), cold.index("# FAST_PATH_START"))
         self.assertIn("! helper_ready && ! server_pid_alive", text)
+        shipped = text.split("install_shipped_launcher() {", 1)[1].split("\ndeps_ready()", 1)[0]
+        self.assertNotIn("curl", shipped)
+        self.assertNotIn("codeload.github.com", shipped)
+        self.assertIn("FAST_PATH_START", shipped)
 
     @unittest.skipIf(sys.platform == "win32", "macOS Bash launcher; Windows version comparison is tested in PowerShell")
     def test_version_compare(self):
