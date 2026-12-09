@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 
 import app_update
 import desktop_window
+import dock_launcher
 
 LAUNCHER = ROOT / "packaging/macos/Transcriber.app/Contents/MacOS/launcher"
 WINDOWS = ROOT / "packaging/windows/launcher.ps1"
@@ -510,7 +511,21 @@ class LaunchOrderTests(unittest.TestCase):
         shipped = text.split("install_shipped_launcher() {", 1)[1].split("\ndeps_ready()", 1)[0]
         self.assertNotIn("curl", shipped)
         self.assertNotIn("codeload.github.com", shipped)
+        self.assertNotIn("zipball", text)
+        self.assertNotIn("refresh_app", text)
         self.assertIn("FAST_PATH_START", shipped)
+        self.assertIn("launcher_ver_newer", shipped)
+        self.assertIn(
+            '"$RESOURCES/app/packaging/macos/Transcriber.app/Contents/MacOS/launcher"',
+            shipped,
+        )
+        self.assertNotIn("github_fetch", fast)
+        self.assertNotIn("curl", fast)
+        build = (ROOT / "packaging/build-macos-zip.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            'cp "$SRC/Contents/MacOS/launcher" "$LAUNCHER_PAYLOAD/launcher"',
+            build,
+        )
 
     @unittest.skipIf(sys.platform == "win32", "macOS Bash launcher; Windows version comparison is tested in PowerShell")
     def test_version_compare(self):
@@ -566,6 +581,91 @@ class LaunchOrderTests(unittest.TestCase):
         self.assertNotIn('id="updateStatus"', html)
         self.assertNotIn("updateStatus", js)
         self.assertNotIn("paintUpdateBanner", js)
+
+
+class DockLauncherTests(unittest.TestCase):
+    def _layout(self, tmp: Path):
+        here = tmp / "猫听转文字.app" / "Contents" / "MacOS"
+        here.mkdir(parents=True)
+        data = tmp / "data"
+        res = tmp / "Resources"
+        bundled = res / "app" / "packaging" / "macos" / "Transcriber.app" / "Contents" / "MacOS"
+        bundled.mkdir(parents=True)
+        pending = data / "pending-update" / "tree" / "packaging" / "macos" / "Transcriber.app" / "Contents" / "MacOS"
+        pending.mkdir(parents=True)
+        return here, data, res, bundled / "launcher", pending / "launcher"
+
+    def _refresh(self, here: Path, data: Path, res: Path) -> subprocess.CompletedProcess:
+        log = data / "refresh.log"
+        return subprocess.run(
+            ["bash", str(LAUNCHER), "--refresh-dock-launcher", str(here), str(data), str(res), str(log)],
+            check=False,
+            text=True,
+            capture_output=True,
+        )
+
+    @unittest.skipIf(sys.platform == "win32", "macOS Bash launcher")
+    def test_shell_refresh_keeps_the_newer_launcher_and_replaces_the_blocker(self):
+        import tempfile
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        here, data, res, bundled, pending = self._layout(tmp)
+        dest = here / "launcher.bash"
+        dest.write_text('#!/bin/bash\nLAUNCHER_VER="20261209b"\n# FAST_PATH_START\necho keep\n', encoding="utf-8")
+        bundled.write_text('#!/bin/bash\nLAUNCHER_VER="20261113a"\n# FAST_PATH_START\necho old\n', encoding="utf-8")
+        proc = self._refresh(here, data, res)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("echo keep", dest.read_text(encoding="utf-8"))
+
+        dest.write_text('#!/bin/bash\nLAUNCHER_VER="20261006b"\nrefresh_app\n', encoding="utf-8")
+        bundled.write_text('#!/bin/bash\nLAUNCHER_VER="20261209b"\n# FAST_PATH_START\necho bundled\n', encoding="utf-8")
+        pending.write_text('#!/bin/bash\nLAUNCHER_VER="20261209c"\n# FAST_PATH_START\necho pending\n', encoding="utf-8")
+        proc = self._refresh(here, data, res)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = dest.read_text(encoding="utf-8")
+        self.assertIn("echo pending", text)
+        self.assertIn("FAST_PATH_START", text)
+        self.assertNotIn("refresh_app", text)
+
+        blocker = bundled.read_text(encoding="utf-8")
+        bundled.write_text('#!/bin/bash\nLAUNCHER_VER="20270101a"\nno fast path\n', encoding="utf-8")
+        proc = self._refresh(here, data, res)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(dest.read_text(encoding="utf-8"), text)
+        bundled.write_text(blocker, encoding="utf-8")
+
+    def test_python_refresh_replaces_only_a_newer_fast_path_launcher(self):
+        import tempfile
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        app_dir = tmp / "installed"
+        src = app_dir / "packaging" / "macos" / "Transcriber.app" / "Contents" / "MacOS" / "launcher"
+        src.parent.mkdir(parents=True)
+        home = tmp / "home"
+        dest = home / "Applications" / "猫听转文字.app" / "Contents" / "MacOS" / "launcher.bash"
+        dest.parent.mkdir(parents=True)
+        other = home / "Applications" / "Other.app" / "Contents" / "MacOS" / "launcher.bash"
+        other.parent.mkdir(parents=True)
+        other.write_text("leave me\n", encoding="utf-8")
+
+        src.write_text('#!/bin/bash\nLAUNCHER_VER="20261113a"\n# FAST_PATH_START\n', encoding="utf-8")
+        dest.write_text('#!/bin/bash\nLAUNCHER_VER="20261209b"\n# FAST_PATH_START\necho keep\n', encoding="utf-8")
+        self.assertFalse(dock_launcher.install_dock_launcher(app_dir, home))
+        self.assertIn("echo keep", dest.read_text(encoding="utf-8"))
+
+        dest.write_text('#!/bin/bash\nLAUNCHER_VER="20261006b"\nrefresh_app\n', encoding="utf-8")
+        self.assertTrue(dock_launcher.install_dock_launcher(app_dir, home))
+        self.assertIn("FAST_PATH_START", dest.read_text(encoding="utf-8"))
+        self.assertEqual(other.read_text(encoding="utf-8"), "leave me\n")
+
+        src.write_text('#!/bin/bash\nLAUNCHER_VER="20270101a"\nno fast path\n', encoding="utf-8")
+        kept = dest.read_text(encoding="utf-8")
+        self.assertFalse(dock_launcher.install_dock_launcher(app_dir, home))
+        self.assertEqual(dest.read_text(encoding="utf-8"), kept)
+        py = (ROOT / "backend" / "dock_launcher.py").read_text(encoding="utf-8")
+        self.assertNotIn("urllib", py)
+        self.assertNotIn("github.com", py)
+        self.assertNotIn("updateStatus", (ROOT / "backend" / "main.py").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

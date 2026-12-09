@@ -53,12 +53,22 @@ ROOT="$(cd "$CONTENTS/.." && pwd)"
 DATA="${HOME}/Library/Application Support/media-transcriber"
 LOG_DIR="${HOME}/Library/Logs"
 LOG="$LOG_DIR/media-transcriber.log"
+REFRESH_ONLY=0
+if [[ "${1:-}" == "--refresh-dock-launcher" ]]; then
+  # Tests and repairs only. Overrides the paths below; never contacts GitHub.
+  REFRESH_ONLY=1
+  HERE="$(cd "$2" && pwd)"
+  DATA="$3"
+  RESOURCES="$(cd "$4" && pwd)"
+  LOG="$5"
+  mkdir -p "$(dirname "$LOG")" "$DATA"
+fi
 PIDFILE="$DATA/server.pid"
 PORT="${MT_PORT:-8766}"
 LOCAL="http://127.0.0.1:${PORT}"
 ARCH="$(uname -m)"
 LOCK="$DATA/launcher.lock"
-LAUNCHER_VER="20261209a"
+LAUNCHER_VER="20261209b"
 
 mkdir -p "$DATA/bin" "$DATA/app" "$DATA/python" "$LOG_DIR"
 # Keep stdout free so $(...) helpers can return a path. All logs go to the file.
@@ -724,33 +734,57 @@ apply_staged_update() {
   return 0
 }
 
+launcher_ver_of() {
+  sed -n 's/^LAUNCHER_VER="\([^"]*\)".*/\1/p' "$1" | head -1
+}
+
+launcher_ver_newer() {
+  # LAUNCHER_VER is YYYYMMDD plus one letter. Byte order matches time order.
+  local hi
+  hi="$(printf '%s\n%s\n' "$1" "$2" | LC_ALL=C sort | tail -n 1)"
+  [[ "$hi" == "$1" && "$1" != "$2" ]]
+}
+
 install_shipped_launcher() {
   # Local files only. The Dock app runs Contents/MacOS/launcher.bash, which an
   # update of Application Support does not replace. Swap the inode so the
   # script already running keeps reading its old file, and the next open
-  # uses the shipped one. Never touches the network.
+  # uses the newer one. Never downloads, and never replaces a newer launcher
+  # with an older copy from a previous release.
   local dest="$HERE/launcher.bash"
   case "$HERE" in
     */Contents/MacOS) ;;
     *) return 0 ;;
   esac
   [[ -f "$dest" ]] || return 0
-  local cand="" c
+  local best="" best_ver="" c ver
   for c in \
       "$DATA/pending-update/tree/packaging/macos/Transcriber.app/Contents/MacOS/launcher" \
-      "$DATA/app/packaging/macos/Transcriber.app/Contents/MacOS/launcher"
+      "$DATA/app/packaging/macos/Transcriber.app/Contents/MacOS/launcher" \
+      "$RESOURCES/app/packaging/macos/Transcriber.app/Contents/MacOS/launcher"
   do
     [[ -f "$c" ]] || continue
-    cand="$c"
-    break
+    grep -q 'FAST_PATH_START' "$c" || continue
+    ver="$(launcher_ver_of "$c")"
+    [[ -n "$ver" ]] || continue
+    if [[ -z "$best_ver" ]] || launcher_ver_newer "$ver" "$best_ver"; then
+      best="$c"
+      best_ver="$ver"
+    fi
   done
-  [[ -n "$cand" ]] || return 0
-  grep -q 'FAST_PATH_START' "$cand" || return 0
-  if cmp -s "$cand" "$dest"; then
+  [[ -n "$best" ]] || return 0
+  if grep -q 'FAST_PATH_START' "$dest"; then
+    local dest_ver
+    dest_ver="$(launcher_ver_of "$dest")"
+    if [[ -n "$dest_ver" ]] && ! launcher_ver_newer "$best_ver" "$dest_ver"; then
+      return 0
+    fi
+  fi
+  if cmp -s "$best" "$dest"; then
     return 0
   fi
   local tmp="$dest.new"
-  cp "$cand" "$tmp" || return 0
+  cp "$best" "$tmp" || return 0
   chmod +x "$tmp" 2>/dev/null || true
   xattr -d com.apple.quarantine "$tmp" 2>/dev/null || true
   mv "$dest" "$dest.prev" 2>/dev/null || true
@@ -759,7 +793,7 @@ install_shipped_launcher() {
     return 0
   fi
   rm -f "$dest.prev"
-  log "installed shipped launcher for the next open"
+  log "installed shipped launcher $best_ver for the next open"
 }
 
 deps_ready() {
@@ -898,6 +932,10 @@ wait_ready() {
   return 0
 }
 
+if [[ "$REFRESH_ONLY" == 1 ]]; then
+  install_shipped_launcher
+  exit 0
+fi
 log "launch begin arch=$ARCH scheme=$SCHEME_LAUNCH launcher=$LAUNCHER_VER resources=$RESOURCES"
 relocate_if_translocated
 if helper_ready; then

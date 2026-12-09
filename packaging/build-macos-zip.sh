@@ -30,6 +30,12 @@ rsync -a --delete --exclude __pycache__ --exclude temp --exclude .venv \
 rsync -a --delete --exclude __pycache__ \
   --exclude _dl --exclude .DS_Store --exclude aurora.js \
   "$ROOT/static/" "$APP_RES/static/"
+# Updates replace Application Support, not MacOS/launcher.bash. Carry the
+# script inside the app payload so the next open can write it back.
+LAUNCHER_PAYLOAD="$APP_RES/packaging/macos/Transcriber.app/Contents/MacOS"
+mkdir -p "$LAUNCHER_PAYLOAD"
+cp "$SRC/Contents/MacOS/launcher" "$LAUNCHER_PAYLOAD/launcher"
+chmod +x "$LAUNCHER_PAYLOAD/launcher"
 
 ARCH="$(uname -m)"
 BIN="$APP/Contents/Resources/bin"

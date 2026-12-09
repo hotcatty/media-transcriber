@@ -134,6 +134,9 @@ def _owned_task(request: Request, task_id: str):
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    if not config.PUBLIC_WEB:
+        import dock_launcher
+        dock_launcher.install_dock_launcher(Path(__file__).resolve().parents[1])
     hint = audio_utils.check_ffmpeg()
     if hint:
         logger.warning(hint)
