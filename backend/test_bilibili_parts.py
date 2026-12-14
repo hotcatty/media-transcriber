@@ -99,6 +99,10 @@ class BilibiliPartIdentityTests(unittest.TestCase):
             canonical_source("https://b23.tv/abc123?p=2"),
             "b23:abc123:p2",
         )
+        self.assertEqual(
+            canonical_source("https://bili2233.cn/G3Kr"),
+            "bili2233:G3Kr",
+        )
 
     def test_prepare_url_keeps_the_part_and_drops_tracking(self):
         vp = _processor()

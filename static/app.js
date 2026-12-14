@@ -664,7 +664,7 @@ function showToast(text, onceKey) {
 
 function platformOf(source) {
   const u = String(source || "").toLowerCase();
-  if (u.includes("bilibili.com") || u.includes("b23.tv")) return "bilibili";
+  if (u.includes("bilibili.com") || u.includes("b23.tv") || u.includes("bili2233.cn")) return "bilibili";
   if (u.includes("xiaoyuzhou")) return "xiaoyuzhou";
   if (u.includes("xiaohongshu.com") || u.includes("xhslink.com") || u.includes("xhslink.cn")) return "xiaohongshu";
   if (u.includes("podcasts.apple.com") || u.includes("itunes.apple.com")) return "apple";

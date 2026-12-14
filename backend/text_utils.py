@@ -180,12 +180,13 @@ def canonical_source(url: str) -> str:
         m = re.search(r"/video/av(\d+)", path, re.I)
         if m:
             return f"bilibili:av{m.group(1)}{suffix}"
-    if host == "b23.tv":
+    if host == "b23.tv" or host == "bili2233.cn":
         slug = path.strip("/")
         if slug:
             part = bilibili_part_query(raw)
             suffix = f":p{part}" if part else ""
-            return f"b23:{slug}{suffix}"
+            prefix = "b23" if host == "b23.tv" else "bili2233"
+            return f"{prefix}:{slug}{suffix}"
 
     if "xiaoyuzhou" in host:
         m = re.search(r"/episode/([^/?]+)", path)
@@ -233,7 +234,7 @@ def platform_label(source: str, source_type: str = "url") -> str:
         name = source.split(":", 1)[-1] if source else ""
         return Path(name).stem or "本地文件"
     u = (source or "").lower()
-    if "bilibili.com" in u or "b23.tv" in u:
+    if "bilibili.com" in u or "b23.tv" in u or "bili2233.cn" in u:
         return "B站视频"
     if "xiaoyuzhou" in u:
         return "小宇宙播客"
@@ -306,6 +307,7 @@ _PUBLIC_HOSTS = (
     "xiaoyuzhoufm.com",
     "bilibili.com",
     "b23.tv",
+    "bili2233.cn",
     "xiaohongshu.com",
     "xhslink.com",
     "xhslink.cn",

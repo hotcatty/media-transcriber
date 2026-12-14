@@ -235,7 +235,7 @@ class VideoProcessor:
     def _headers_for(self, url: str) -> dict:
         headers = {"User-Agent": self._UA}
         u = (url or "").lower()
-        if "bilibili.com" in u or "b23.tv" in u:
+        if "bilibili.com" in u or "b23.tv" in u or "bili2233.cn" in u:
             headers["Referer"] = "https://www.bilibili.com/"
         elif "xiaohongshu.com" in u or "xhslink.com" in u or "xhslink.cn" in u:
             headers["User-Agent"] = self._XHS_UA
@@ -349,7 +349,17 @@ class VideoProcessor:
 
     def _is_bilibili(self, url: str) -> bool:
         u = (url or "").lower()
-        return "bilibili.com" in u or "b23.tv" in u
+        return "bilibili.com" in u or "b23.tv" in u or "bili2233.cn" in u
+
+    def _is_bili_short(self, url: str) -> bool:
+        """b23.tv and bili2233.cn. The latter is the current 复制链接 host."""
+        host = self._url_host(url)
+        return (
+            host == "b23.tv"
+            or host.endswith(".b23.tv")
+            or host == "bili2233.cn"
+            or host.endswith(".bili2233.cn")
+        )
 
     def _is_xiaohongshu(self, url: str) -> bool:
         return is_xiaohongshu_url(url)
@@ -370,7 +380,7 @@ class VideoProcessor:
             return url
 
     def _one_hop_location(self, url: str) -> Optional[str]:
-        """One redirect only. Following b23.tv all the way hits the video page and gets blocked."""
+        """One redirect only. Following a short link all the way hits the video page and gets blocked."""
 
         class _StopRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -404,7 +414,7 @@ class VideoProcessor:
     def _expand_b23_hops(self, url: str) -> str:
         current = url
         for _ in range(3):
-            if "b23.tv" not in (current or "").lower():
+            if not self._is_bili_short(current):
                 break
             loc = self._one_hop_location(current)
             if not loc:
@@ -425,7 +435,7 @@ class VideoProcessor:
                 if self._bvid(current) or self._avid(current):
                     break
                 low = (current or "").lower()
-                if "bilibili.com" not in low and "b23.tv" not in low:
+                if "bilibili.com" not in low and not self._is_bili_short(current):
                     break
                 loc = self._one_hop_location(current)
                 if not loc:
@@ -481,8 +491,7 @@ class VideoProcessor:
             return ""
 
     def _canonical_bilibili_video_url(self, url: str) -> str:
-        host = self._url_host(url)
-        if host == "b23.tv" or host.endswith(".b23.tv"):
+        if self._is_bili_short(url):
             return ""
         page = self._bilibili_page_query(url)
         bvid = self._bvid(url)
@@ -516,14 +525,14 @@ class VideoProcessor:
     def _prepare_bilibili_url(self, raw: str) -> str:
         self._bili_input_short = not self._is_full_bilibili_video_url(raw)
         current = raw
-        if "b23.tv" in (current or "").lower():
+        if self._is_bili_short(current):
             current = self._expand_b23(current)
         elif self._bili_input_short and not (self._bvid(current) or self._avid(current)):
             current = self._expand_other_short(current)
         canon = self._canonical_bilibili_video_url(current)
-        if not canon and "b23.tv" not in (current or "").lower():
+        if not canon and not self._is_bili_short(current):
             canon = self._canonical_bilibili_video_url(raw)
-        if not canon and (self._bvid(raw) or self._avid(raw)) and "b23.tv" in (raw or "").lower():
+        if not canon and (self._bvid(raw) or self._avid(raw)) and self._is_bili_short(raw):
             # Slug already carries the id; still expanded above. Use it if the hop had no Location.
             page = self._bilibili_page_query(raw)
             bvid = self._bvid(raw)

@@ -23,12 +23,15 @@ from text_utils import (
     LOGIN_PARSE_HINT,
     TEMPORARY_PARSE_HINT,
     bili_block_hint,
+    canonical_source,
     fail_hint_for_task,
     friendly_error,
+    host_allowed_on_public,
     is_charge_blocked,
     is_charge_gated,
     is_charge_need_login,
     is_login_required,
+    platform_label,
 )
 from video_processor import VideoProcessor, _BiliBlocked
 import config
@@ -85,6 +88,68 @@ class Bilibili412Tests(unittest.TestCase):
         self.assertEqual(out, FULL)
         self.assertEqual(hops, ["https://b23.tv/abc123"])
         self.assertTrue(vp._bili_input_short)
+
+    def test_bili2233_expands_before_api_shape(self):
+        vp = _processor()
+        hops = []
+
+        def hop(url):
+            hops.append(url)
+            return "https://www.bilibili.com/video/BV1onyAzhE43?spm_id_from=333.788"
+
+        vp._one_hop_location = hop
+        out = vp.prepare_url("https://bili2233.cn/G3Kr")
+        self.assertEqual(out, "https://www.bilibili.com/video/BV1onyAzhE43")
+        self.assertEqual(hops, ["https://bili2233.cn/G3Kr"])
+        self.assertTrue(vp._bili_input_short)
+        self.assertNotIn("bili2233.cn", out)
+
+    def test_bili2233_follows_b23_before_api(self):
+        vp = _processor()
+        hops = []
+
+        def hop(url):
+            hops.append(url)
+            if "bili2233.cn" in url:
+                return "https://b23.tv/G3Kr"
+            return "https://www.bilibili.com/video/BV1onyAzhE43?spm_id_from=1"
+
+        vp._one_hop_location = hop
+        out = vp.prepare_url("前面的字 https://bili2233.cn/G3Kr 后面的字")
+        self.assertEqual(out, "https://www.bilibili.com/video/BV1onyAzhE43")
+        self.assertEqual(hops, ["https://bili2233.cn/G3Kr", "https://b23.tv/G3Kr"])
+
+    def test_bili2233_412_retries_once_then_asks_for_full_url(self):
+        vp = _processor()
+        hops = {"n": 0}
+
+        def hop(_url):
+            hops["n"] += 1
+            raise _BiliBlocked()
+
+        vp._one_hop_location = hop
+        with self.assertRaises(Exception) as caught:
+            vp.prepare_url("https://bili2233.cn/G3Kr")
+        self.assertEqual(str(caught.exception), BILI_SHORT_LINK_HINT)
+        self.assertNotIn("412", str(caught.exception))
+        self.assertNotIn("登录", str(caught.exception))
+        self.assertEqual(hops["n"], 2)
+
+    def test_public_allowlist_accepts_bili2233_and_xiaohongshu(self):
+        self.assertTrue(host_allowed_on_public("https://bili2233.cn/G3Kr"))
+        self.assertTrue(host_allowed_on_public("https://www.bili2233.cn/G3Kr"))
+        self.assertTrue(host_allowed_on_public("复制 https://bili2233.cn/G3Kr 打开"))
+        self.assertTrue(host_allowed_on_public("https://b23.tv/abc123"))
+        self.assertTrue(host_allowed_on_public("https://www.bilibili.com/video/BV1onyAzhE43"))
+        self.assertTrue(host_allowed_on_public("https://m.bilibili.com/video/BV1onyAzhE43"))
+        self.assertTrue(host_allowed_on_public("https://www.xiaohongshu.com/explore/abc"))
+        self.assertTrue(host_allowed_on_public("https://xhslink.com/a/abc"))
+        self.assertTrue(host_allowed_on_public("https://xhslink.cn/a/abc"))
+        self.assertFalse(host_allowed_on_public("https://bili2233.cn.evil.example/G3Kr"))
+        self.assertFalse(host_allowed_on_public("https://example.com/video"))
+        self.assertEqual(platform_label("https://bili2233.cn/G3Kr"), "B站视频")
+        self.assertEqual(canonical_source("https://bili2233.cn/G3Kr"), "bili2233:G3Kr")
+        self.assertEqual(canonical_source("https://b23.tv/abc123?p=2"), "b23:abc123:p2")
 
     def test_b23_with_bvid_slug_still_expands(self):
         vp = _processor()
@@ -305,6 +370,36 @@ class Bilibili412Tests(unittest.TestCase):
             video_processor.yt_dlp.YoutubeDL = original_ydl
         self.assertEqual(str(caught.exception), BILI_SHORT_LINK_HINT)
         self.assertEqual(charge_calls["n"], 0)
+        self.assertNotIn("登录", str(caught.exception))
+
+    def test_bili2233_api_sees_full_url_not_the_short_link(self):
+        vp = _processor()
+        seen = []
+
+        def hop(url):
+            self.assertEqual(url, "https://bili2233.cn/G3Kr")
+            return "https://www.bilibili.com/video/BV1onyAzhE43?spm_id_from=333.788"
+
+        async def fake_api(url, *_a, **_k):
+            seen.append(url)
+            raise Exception("HTTP Error 412: Precondition Failed")
+
+        class Boom:
+            def __init__(self, *_a, **_k):
+                raise AssertionError("yt-dlp should not run after a block")
+
+        vp._one_hop_location = hop
+        vp._download_bilibili_api = fake_api
+        original_ydl = video_processor.yt_dlp.YoutubeDL
+        video_processor.yt_dlp.YoutubeDL = Boom
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(Exception) as caught:
+                    asyncio.run(vp.download_and_convert("https://bili2233.cn/G3Kr", Path(tmp)))
+        finally:
+            video_processor.yt_dlp.YoutubeDL = original_ydl
+        self.assertEqual(seen, ["https://www.bilibili.com/video/BV1onyAzhE43"])
+        self.assertEqual(str(caught.exception), BILI_SHORT_LINK_HINT)
         self.assertNotIn("登录", str(caught.exception))
 
     def test_ydl_412_retries_once(self):
