@@ -1,0 +1,49 @@
+name: Intel Mac release check
+on:
+  push:
+    branches: [fix/mac-chip-checks]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+        default: v1.3.4
+      sha256:
+        description: Expected SHA-256 of MediaTranscriber-macOS.zip
+        required: true
+        default: 1cba41105cf738d077db4f207dce98dba23c0603f1e29d3ff9276a5149d1fb72
+
+permissions:
+  contents: read
+
+jobs:
+  intel:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Confirm native Intel and verify the published universal ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || 'v1.3.4' }}
+          SHA256: ${{ inputs.sha256 || '1cba41105cf738d077db4f207dce98dba23c0603f1e29d3ff9276a5149d1fb72' }}
+        run: |
+          sw_vers
+          uname -m
+          [[ "$(uname -m)" == x86_64 ]]
+          sysctl -n machdep.cpu.brand_string | grep -i Intel
+          [[ "$(sysctl -in sysctl.proc_translated)" != 1 ]]
+          [[ "$TAG" =~ ^v[0-9]+([.][0-9]+)*$ && "$SHA256" =~ ^[a-f0-9]{64}$ ]]
+          gh release download "$TAG" --pattern MediaTranscriber-macOS.zip --output "$RUNNER_TEMP/mac.zip"
+          printf '%s  %s\n' "$SHA256" "$RUNNER_TEMP/mac.zip" | shasum -a 256 -c -
+      - name: Test first launch, recovery, WebKit and speech recognition
+        env:
+          MT_TEST_TRANSCRIBE: '1'
+          HF_ENDPOINT: https://huggingface.co
+        run: python3 -u packaging/macos/test-package.py "$RUNNER_TEMP/mac.zip"

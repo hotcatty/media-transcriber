@@ -81,12 +81,14 @@ def launch(bundle, home, expected):
                     with opener.open(origin + "/api/health", timeout=90) as response:
                         health = json.load(response)
                     assert health["ok"] and health["engine"]["faster_whisper_installed"], health
+                    if os.uname().machine == "x86_64":
+                        assert health["engine"]["local_backend"] == "faster-whisper", health
                     print(f"PASS {expected}: desktop loaded urlInput, backend and audio ready, "
                           f"engine={health['engine']['local_backend']}, {time.monotonic()-start:.1f}s", flush=True)
                     return
             if proc.poll() is not None:
                 raise RuntimeError(f"launcher exited: {proc.returncode}")
-            time.sleep(0.2)
+            time.sleep(0.05)
         raise TimeoutError("Mac launch exceeded test deadline")
     except Exception:
         if log.exists():
@@ -116,6 +118,7 @@ with tempfile.TemporaryDirectory(prefix="猫听 Mac ") as directory:
         launch(bundle, home, "clean light install")
     else:
         launch(bundle, home, "clean offline install")
+    runtime = data / ("mac-runtime-" + os.uname().machine)
     assert "offline runtime installed" in (home / "Library/Logs/media-transcriber.log").read_text()
     (data / "temp").mkdir(exist_ok=True)
     (data / "temp/example.txt").write_text("test transcript")
@@ -124,12 +127,14 @@ with tempfile.TemporaryDirectory(prefix="猫听 Mac ") as directory:
     bundle.rename(moved)
     launch(moved, home, "moved app")
     assert "using installed offline runtime" in (home / "Library/Logs/media-transcriber.log").read_text()
-    runtime = data / ("mac-runtime-" + os.uname().machine)
     (runtime / "bin/python3.12").unlink()
     launch(moved, home, "interrupted installation")
     assert (data / "temp/example.txt").read_text() == "test transcript"
     assert (data / "cookies.txt").read_text() == "test login"
     print("PASS user files unchanged", flush=True)
+    if os.environ.get("MT_TEST_TRANSCRIBE") == "1":
+        subprocess.run([str(runtime / "bin/python3.12"), "-I", "-u", str(root / "test-intel-transcription.py")],
+                       env=dict(os.environ, HOME=str(home)), check=True, timeout=600)
     (runtime / ".installed").unlink()
     payload = moved / f"Contents/Resources/offline/runtime-{os.uname().machine}.tar.gz"
     payload.write_bytes(b"corrupt-test-payload")
