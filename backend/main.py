@@ -142,7 +142,8 @@ async def lifespan(_: FastAPI):
         logger.warning(hint)
     store.prune()
     jobs.start()
-    logger.info(f"engine: {engines.describe()}")
+    # Importing both transcription engines just for a log entry can block
+    # every startup request, including /api/ping, on a first Mac launch.
     yield
     jobs.stop()
 
@@ -277,8 +278,8 @@ async def open_external(request: Request):
 
 @app.get("/api/health")
 async def health(request: Request):
-    info = engines.describe()
-    ffmpeg_hint = audio_utils.check_ffmpeg()
+    info = await asyncio.to_thread(engines.describe)
+    ffmpeg_hint = await asyncio.to_thread(audio_utils.check_ffmpeg)
     interrupted = []
     if not _isolate_visitors(request):
         interrupted = [

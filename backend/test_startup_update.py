@@ -495,54 +495,26 @@ class ModeTests(unittest.TestCase):
 
 
 class LaunchOrderTests(unittest.TestCase):
-    def test_mac_cold_start_does_not_download_before_the_window(self):
+    def test_mac_first_run_uses_bundled_components_and_only_pings_loopback(self):
         text = LAUNCHER.read_text(encoding="utf-8")
-        cold = text.split("acquire_launch_lock", 1)[1]
-        self.assertNotIn("refresh_app", cold)
-        self.assertNotIn("codeload.github.com", cold)
-        fast = cold.split("# FAST_PATH_START", 1)[1].split("# FAST_PATH_END", 1)[0]
-        self.assertLess(fast.index("start_server"), fast.index("open_desktop_window"))
-        slow = cold.split("# SLOW_PATH_START", 1)[1].split("# SLOW_PATH_END", 1)[0]
-        self.assertLess(slow.index("open_desktop_window"), slow.index("ensure_uv"))
-        self.assertLess(cold.index("use_local_app"), cold.index("# FAST_PATH_START"))
-        self.assertLess(cold.index("apply_staged_update"), cold.index("install_shipped_launcher"))
-        self.assertLess(cold.index("install_shipped_launcher"), cold.index("# FAST_PATH_START"))
-        self.assertIn("! helper_ready && ! server_pid_alive", text)
-        shipped = text.split("install_shipped_launcher() {", 1)[1].split("\ndeps_ready()", 1)[0]
-        self.assertNotIn("curl", shipped)
-        self.assertNotIn("codeload.github.com", shipped)
-        self.assertNotIn("zipball", text)
-        self.assertNotIn("refresh_app", text)
-        self.assertIn("FAST_PATH_START", shipped)
-        self.assertIn("launcher_ver_newer", shipped)
-        self.assertIn(
-            '"$RESOURCES/app/packaging/macos/Transcriber.app/Contents/MacOS/launcher"',
-            shipped,
-        )
-        self.assertNotIn("github_fetch", fast)
-        self.assertNotIn("curl", fast)
-        self.assertIn("正在安装依赖", slow)
-        self.assertIn("正在准备音频组件", slow)
-        self.assertIn("PIP_TIMEOUT_SEC=720", text)
-        self.assertIn("INSTALL_TIMEOUT_SEC=1200", text)
-        self.assertIn("DOWNLOAD_TIMEOUT_SEC=300", text)
-        self.assertIn("run_with_timeout", text)
-        self.assertIn("请退出后重新打开", text)
-        self.assertIn("copy_bundled_ffmpeg", text)
-        waiting = (ROOT / "packaging/macos/Transcriber.app/Contents/Resources/waiting.html").read_text(encoding="utf-8")
-        self.assertIn("j.error", waiting)
-        self.assertIn("j.message", waiting)
-        splash = (ROOT / "desktop_splash.py").read_text(encoding="utf-8")
-        self.assertIn("first-run.json", splash)
-        self.assertIn("还在继续", text)
+        for old in ("start_bootstrap", "ThreadingHTTPServer", "pip install", "github_fetch",
+                    "https://github.com/", "refresh_app", "zipball", "codeload.github.com"):
+            self.assertNotIn(old, text)
+        self.assertEqual(text.count("/usr/bin/curl"), 1)
+        self.assertIn("--noproxy '*'", text)
+        self.assertIn('"$LOCAL/api/ping"', text)
+        self.assertIn("runtime-$ARCH.tar.gz", text)
+        cold = text.split('log "launch begin arch=', 1)[1]
+        calls = [line.strip().split(" ")[0] for line in cold.splitlines()]
+        sequence = ["acquire_launch_lock", "show_setup", "use_local_app", "apply_staged_update",
+                    "install_shipped_launcher", "prepare_runtime", "start_server", "wait_ready",
+                    "open_desktop_window"]
+        self.assertEqual([calls.index(c) for c in sequence], sorted(calls.index(c) for c in sequence))
+        self.assertIn('launcher_ver_newer', text)
+        self.assertIn('FAST_PATH_START', text)
         build = (ROOT / "packaging/build-macos-zip.sh").read_text(encoding="utf-8")
-        self.assertIn(
-            'cp "$SRC/Contents/MacOS/launcher" "$LAUNCHER_PAYLOAD/launcher"',
-            build,
-        )
-        self.assertIn("ffmpeg-darwin-arm64.gz", build)
-        self.assertIn("ffmpeg-cache", build)
-        self.assertIn("reuse cached", build)
+        self.assertIn('cp "$SRC/Contents/MacOS/launcher" "$LAUNCHER_PAYLOAD/launcher"', build)
+        self.assertIn('runtime-$arch.tar.gz', build)
 
     @unittest.skipIf(sys.platform == "win32", "macOS Bash launcher; Windows version comparison is tested in PowerShell")
     def test_version_compare(self):

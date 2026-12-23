@@ -129,7 +129,12 @@ def main() -> int:
     os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
     base = _url()
     # Windows must show a window before any network request.
-    kind = "down" if sys.platform == "win32" else wait_until_up(base)
+    mac_marker = os.getenv("MT_WINDOW_READY_FILE") if sys.platform == "darwin" else None
+    if mac_marker:
+        # The native Mac launcher already verified the real backend.
+        kind = "ready"
+    else:
+        kind = "down" if sys.platform == "win32" else wait_until_up(base)
     try:
         import webview
     except ImportError:
@@ -174,6 +179,12 @@ def main() -> int:
         window.events.closed += closed.set
         webview.start(load_when_ready, gui="edgechromium", private_mode=False)
     else:
+        if mac_marker:
+            def on_loaded():
+                if window.evaluate_js("Boolean(document.getElementById('urlInput'))"):
+                    Path(mac_marker).write_text(str(os.getpid()), encoding="ascii")
+
+            window.events.loaded += on_loaded
         webview.start(private_mode=False)
     return 0
 

@@ -178,6 +178,7 @@ class VideoProcessor:
     def _find_ffmpeg() -> str:
         import shutil
         for candidate in [
+            os.environ.get("MT_FFMPEG", ""),
             '/opt/homebrew/bin/ffmpeg',   # Apple Silicon Homebrew
             '/usr/local/bin/ffmpeg',       # Intel Homebrew
             shutil.which('ffmpeg') or '',

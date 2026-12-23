@@ -68,754 +68,173 @@ PORT="${MT_PORT:-8766}"
 LOCAL="http://127.0.0.1:${PORT}"
 ARCH="$(uname -m)"
 LOCK="$DATA/launcher.lock"
-LAUNCHER_VER="20261223a"
+LAUNCHER_VER="20261223b"
 STATUS_FILE="$DATA/first-run.json"
-PIP_TIMEOUT_SEC=720
-INSTALL_TIMEOUT_SEC=1200
-DOWNLOAD_TIMEOUT_SEC=300
-CURRENT_SETUP_TITLE="正在准备本机组件"
-CURRENT_SETUP_MESSAGE="第一次需要自动下载运行环境，大约几分钟。窗口会一直开着，还在继续。"
-
-mkdir -p "$DATA/bin" "$DATA/app" "$DATA/python" "$LOG_DIR"
-# Keep stdout free so $(...) helpers can return a path. All logs go to the file.
+DIAG="$LOG_DIR/media-transcriber-diag.txt"
+RUNTIME="$DATA/mac-runtime-$ARCH"
+ARCHIVE="$RESOURCES/offline/runtime-$ARCH.tar.gz"
+PY="$RUNTIME/bin/python3.12"
+SPLASH_PID=""
+SERVER_PID=""
+STAGING=""
+WINDOW_MARKER="$DATA/window-ready.txt"
+mkdir -p "$DATA/app" "$LOG_DIR" || exit 1
 exec 2>>"$LOG"
-
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG"; }
 
-notify() { log "note: $1 $2"; }
-
-relocate_if_translocated() {
-  case "$CONTENTS" in
-    */AppTranslocation/*) ;;
-    *) return 0 ;;
-  esac
-  local bundle dest
-  bundle="$(cd "$CONTENTS/.." && pwd)"
-  dest="${HOME}/Applications/猫听转文字.app"
-  mkdir -p "${HOME}/Applications"
-  log "relocate $bundle -> $dest"
-  rm -rf "$dest"
-  if ! /usr/bin/ditto --norsrc --noextattr --noqtn "$bundle" "$dest" 2>>"$LOG"; then
-    log "relocate failed; continue from translocation"
-    return 0
-  fi
-  xattr -cr "$dest" 2>/dev/null || true
-  xattr -d com.apple.quarantine "$dest" 2>/dev/null || true
-  log "open relocated app"
-  /usr/bin/open "$dest"
-  exit 0
-}
-
-acquire_launch_lock() {
-  local lp
-  if [[ -f "$LOCK" ]]; then
-    lp="$(cat "$LOCK" 2>/dev/null || true)"
-    if [[ -n "${lp}" ]] && kill -0 "$lp" 2>/dev/null; then
-      log "already launching pid=$lp"
-      show_waiting_page
-      exit 0
-    fi
-  fi
-  echo $$ >"$LOCK"
-  trap 'rm -f "$LOCK"' EXIT
-}
+# Use only the selected runtime and loopback. Developer shell settings must
+# not change the Python import path or turn a local ping into a proxy request.
+unset PYTHONHOME PYTHONPATH MT_DESKTOP_URL
+unset MT_AUTO_UPDATE
+export MT_UPDATE_PROMPT=1
+export PYTHONNOUSERSITE=1 MT_HOST=127.0.0.1 MT_PORT="$PORT"
+export MT_TEMP_DIR="$DATA/temp" MT_COOKIE_FILE="$DATA/cookies.txt"
+export MT_MODELS_DIR="$HOME/.cache/media-transcriber/models"
+export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
+export MT_FFMPEG="$RUNTIME/bin/ffmpeg" MT_FFPROBE="$RUNTIME/bin/ffprobe"
+export PATH="$RUNTIME/bin:$DATA/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
 
 helper_ready() {
   local body
-  body="$(curl -fsS --max-time 1 "${LOCAL}/api/ping" 2>/dev/null)" || return 1
-  printf '%s' "$body" | grep -q '"app":"media-transcriber"\|"app": "media-transcriber"' || return 1
-  printf '%s' "$body" | grep -q '"preparing": true\|"preparing":true' && return 1
-  return 0
-}
-
-server_pid_alive() {
-  # The real server is starting. Do not bind the bootstrap page on its port.
-  local old
-  [[ -f "$PIDFILE" ]] || return 1
-  old="$(cat "$PIDFILE" 2>/dev/null || true)"
-  [[ -n "$old" ]] && kill -0 "$old" 2>/dev/null
-}
-
-say_ready() {
-  log "ready"
-  stop_splash
-  open_desktop_window
-}
-
-export MT_HOST="127.0.0.1"
-export MT_PORT="$PORT"
-export MT_FIRST_RUN_STATUS="$STATUS_FILE"
-export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-30}"
-# 有新版本时在窗口里确认后再下载，不在后台自动下载。
-unset MT_AUTO_UPDATE
-export MT_UPDATE_PROMPT=1
-export MT_TEMP_DIR="$DATA/temp"
-export MT_COOKIE_FILE="$DATA/cookies.txt"
-export MT_MODELS_DIR="${HOME}/.cache/media-transcriber/models"
-export MT_FFMPEG="$DATA/bin/ffmpeg"
-export MT_FFPROBE="$DATA/bin/ffprobe"
-export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
-# Do not pin a single PyPI mirror: tuna often returns 403 off-campus.
-unset UV_INDEX_URL PIP_INDEX_URL
-export UV_PYTHON_INSTALL_MIRROR="${UV_PYTHON_INSTALL_MIRROR:-https://cdn.npmmirror.com/binaries/python-build-standalone}"
-if [[ -d "$RESOURCES/python" && -n "$(find "$RESOURCES/python" -type f 2>/dev/null | head -1)" ]]; then
-  export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$RESOURCES/python}"
-else
-  export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$DATA/python}"
-fi
-export PATH="$DATA/bin:$RESOURCES/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-
-WAITING="$RESOURCES/waiting.html"
-BOOT_PID=""
-
-json_escape() {
-  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+  body="$(/usr/bin/curl -q --noproxy '*' -fsS --max-time 1 "$LOCAL/api/ping" 2>/dev/null)" || return 1
+  [[ "$body" =~ \"app\"[[:space:]]*:[[:space:]]*\"media-transcriber\" ]] &&
+    [[ "$body" =~ \"ok\"[[:space:]]*:[[:space:]]*true ]] &&
+    [[ "$body" =~ \"preparing\"[[:space:]]*:[[:space:]]*false ]]
 }
 
 set_setup_status() {
-  local title="$1"
-  local message="$2"
-  local error="${3:-}"
-  CURRENT_SETUP_TITLE="$title"
-  CURRENT_SETUP_MESSAGE="$message"
-  mkdir -p "$DATA"
-  printf '{"title":"%s","message":"%s","error":"%s"}\n' \
-    "$(json_escape "$title")" \
-    "$(json_escape "$message")" \
-    "$(json_escape "$error")" \
-    >"$STATUS_FILE"
+  # Only fixed messages from this script are written here, never command output.
+  printf '{"title":"%s","message":"%s","error":"%s"}\n' "$1" "$2" "${3:-}" >"$STATUS_FILE.$$" &&
+    mv -f "$STATUS_FILE.$$" "$STATUS_FILE"
 }
 
-first_run_ui_alive() {
-  local p
-  if desktop_window_running; then
-    return 0
+show_setup() {
+  set_setup_status "$1" "$2"
+  if [[ -z "$SPLASH_PID" && -x "$HERE/setup" ]]; then
+    "$HERE/setup" "$STATUS_FILE" "$DIAG" >>"$LOG" 2>&1 &
+    SPLASH_PID=$!
   fi
-  [[ -f "$DATA/splash.pid" ]] || return 1
-  p="$(cat "$DATA/splash.pid" 2>/dev/null || true)"
-  [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null
 }
 
-kill_tree() {
-  local pid="$1"
-  local kids kid
-  [[ -n "$pid" ]] || return 0
-  kids="$(pgrep -P "$pid" 2>/dev/null || true)"
-  for kid in $kids; do
-    kill_tree "$kid"
-  done
-  kill "$pid" 2>/dev/null || true
+finish_setup() {
+  printf '{"done":true}\n' >"$STATUS_FILE.$$" && mv -f "$STATUS_FILE.$$" "$STATUS_FILE"
+  if [[ -n "$SPLASH_PID" ]]; then
+    kill "$SPLASH_PID" 2>/dev/null || true
+    SPLASH_PID=""
+  fi
 }
 
-run_with_timeout() {
-  # Run a command with an overall timeout. Heartbeat keeps the waiting page moving.
-  local seconds="$1"
-  local title="$2"
-  local message="$3"
-  shift 3
-  local pid start now elapsed
-  set_setup_status "$title" "$message"
-  "$@" >>"$LOG" 2>&1 &
-  pid="$!"
-  start="$(date +%s)"
-  while kill -0 "$pid" 2>/dev/null; do
-    now="$(date +%s)"
-    elapsed=$((now - start))
-    if [[ "$elapsed" -ge "$seconds" ]]; then
-      log "timeout after ${seconds}s: $*"
-      kill_tree "$pid"
-      wait "$pid" 2>/dev/null || true
-      return 124
+cleanup() {
+  if [[ -n "$STAGING" ]]; then rm -rf "$STAGING"; fi
+  if [[ "$(cat "$LOCK" 2>/dev/null | tr -d '[:space:]')" == "$$" ]]; then rm -f "$LOCK"; fi
+}
+
+acquire_launch_lock() {
+  if ! /usr/bin/shlock -f "$LOCK" -p "$$"; then
+    log "another launch is in progress"
+    # A pre-offline launcher may still hold the lock while its download stalls.
+    # Do not write its status file or terminate another process.
+    if [[ -x "$HERE/setup" ]]; then
+      "$HERE/setup" --busy "$LOG" >>"$LOG" 2>&1
     fi
-    set_setup_status "$title" "${message}已经进行了 ${elapsed} 秒，还在继续。"
-    sleep 2
-  done
-  wait "$pid"
-  return $?
-}
-
-stop_bootstrap() {
-  if [[ -n "${BOOT_PID}" ]] && kill -0 "$BOOT_PID" 2>/dev/null; then
-    kill "$BOOT_PID" 2>/dev/null || true
-    wait "$BOOT_PID" 2>/dev/null || true
+    exit 0
   fi
-  BOOT_PID=""
-}
-
-start_bootstrap() {
-  if helper_ready; then
-    return 0
-  fi
-  if curl -fsS --max-time 1 "${LOCAL}/api/ping" >/dev/null 2>&1; then
-    return 0
-  fi
-  local py=""
-  if command -v python3 >/dev/null 2>&1; then
-    py="$(command -v python3)"
-  elif [[ -x /usr/bin/python3 ]]; then
-    py="/usr/bin/python3"
-  fi
-  [[ -n "$py" ]] || return 0
-  "$py" -c 'import http.server' >/dev/null 2>&1 || return 0
-  (
-    PORT="$PORT" WAITING="$WAITING" STATUS="$STATUS_FILE" "$py" - <<'PY'
-import json
-import os
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-
-PORT = int(os.environ["PORT"])
-waiting_path = Path(os.environ.get("WAITING", ""))
-WAITING = waiting_path.read_bytes() if waiting_path.is_file() else b""
-STATUS = Path(os.environ.get("STATUS", ""))
-
-def ping_body():
-    data = {
-        "ok": True,
-        "app": "media-transcriber",
-        "preparing": True,
-        "title": "正在准备本机组件",
-        "message": "第一次需要自动下载运行环境，大约几分钟。窗口会一直开着，好了会自动进入。",
-        "error": "",
-    }
-    if STATUS.is_file():
-        try:
-            extra = json.loads(STATUS.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeError):
-            extra = None
-        if isinstance(extra, dict):
-            for key in ("title", "message", "error"):
-                if extra.get(key):
-                    data[key] = extra.get(key)
-    return json.dumps(data, ensure_ascii=False).encode("utf-8")
-
-class H(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        return
-
-    def _cors(self):
-        origin = self.headers.get("Origin", "*")
-        self.send_header("Access-Control-Allow-Origin", origin)
-        self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
-        self.send_header(
-            "Access-Control-Allow-Headers",
-            self.headers.get("Access-Control-Request-Headers", "*"),
-        )
-
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self._cors()
-        self.end_headers()
-
-    def do_GET(self):
-        path = self.path.split("?", 1)[0]
-        if path == "/api/ping":
-            body = ping_body()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self._cors()
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self._cors()
-        self.send_header("Content-Length", str(len(WAITING)))
-        self.end_headers()
-        self.wfile.write(WAITING)
-
-ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
-PY
-  ) &
-  BOOT_PID="$!"
-}
-
-show_waiting_page() {
-  open_desktop_window
-}
-
-stop_splash() {
-  local p
-  [[ -f "$DATA/splash.pid" ]] || return 0
-  p="$(cat "$DATA/splash.pid" 2>/dev/null || true)"
-  rm -f "$DATA/splash.pid"
-  if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
-    kill "$p" 2>/dev/null || true
-    wait "$p" 2>/dev/null || true
-  fi
-}
-
-desktop_window_running() {
-  local p
-  [[ -f "$DATA/window.pid" ]] || return 1
-  p="$(cat "$DATA/window.pid" 2>/dev/null || true)"
-  [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null
-}
-
-close_desktop_window() {
-  local p
-  [[ -f "$DATA/window.pid" ]] || return 0
-  p="$(cat "$DATA/window.pid" 2>/dev/null || true)"
-  rm -f "$DATA/window.pid"
-  if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
-    log "close desktop window pid=$p"
-    kill "$p" 2>/dev/null || true
-    wait "$p" 2>/dev/null || true
-  fi
-}
-
-open_desktop_window() {
-  local force="${1:-}"
-  if [[ "$force" == "force" ]]; then
-    close_desktop_window
-  elif desktop_window_running; then
-    log "desktop window already open"
-    return 0
-  fi
-  local py="$DATA/venv/bin/python"
-  local script="$DATA/app/desktop_window.py"
-  if [[ ! -f "$script" && -f "$RESOURCES/app/desktop_window.py" ]]; then
-    script="$RESOURCES/app/desktop_window.py"
-  fi
-  if [[ -x "$py" && -f "$script" ]]; then
-    if ! helper_ready && ! server_pid_alive; then
-      start_bootstrap
-      local i
-      for i in 1 2 3 4 5 6 7 8 9 10; do
-        if curl -fsS --max-time 1 "${LOCAL}/api/ping" >/dev/null 2>&1; then
-          break
-        fi
-        sleep 0.2
-      done
-    fi
-    log "open desktop window"
-    "$py" "$script" >>"$LOG" 2>&1 &
-    echo $! >"$DATA/window.pid"
-    return 0
-  fi
-  local splash="$RESOURCES/desktop_splash.py"
-  [[ -f "$splash" ]] || splash="$DATA/app/desktop_splash.py"
-  if [[ -f "$splash" ]]; then
-    local spy=""
-    if command -v python3 >/dev/null 2>&1; then
-      spy="$(command -v python3)"
-    elif [[ -x /usr/bin/python3 ]]; then
-      spy="/usr/bin/python3"
-    fi
-    if [[ -n "$spy" ]]; then
-      log "open splash"
-      "$spy" "$splash" >>"$LOG" 2>&1 &
-      echo $! >"$DATA/splash.pid"
-      return 0
-    fi
-  fi
-  if ! helper_ready && ! server_pid_alive; then
-    start_bootstrap
-    local i
-    for i in 1 2 3 4 5 6 7 8 9 10; do
-      if curl -fsS --max-time 1 "${LOCAL}/api/ping" >/dev/null 2>&1; then
-        break
-      fi
-      sleep 0.2
-    done
-  fi
-  /usr/bin/open "$LOCAL" >/dev/null 2>&1 || true
-}
-
-wait_desktop_window() {
-  local p
-  p="$(cat "$DATA/window.pid" 2>/dev/null || true)"
-  if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
-    wait "$p" 2>/dev/null || true
-  fi
-}
-
-copy_exec() {
-  local from="$1" to="$2"
-  cp -X "$from" "$to" 2>/dev/null || cp "$from" "$to"
-  xattr -cr "$to" 2>/dev/null || true
-  xattr -d com.apple.quarantine "$to" 2>/dev/null || true
-  chmod +x "$to"
-}
-
-# True if this Mac can actually execute the binary (catches ARM uv on Intel).
-runs_here() {
-  local p="$1"
-  [[ -n "$p" && -x "$p" ]] || return 1
-  "$p" --version >/dev/null 2>&1 && return 0
-  "$p" -version >/dev/null 2>&1 && return 0
-  return 1
-}
-
-build_diagnostics() {
-  printf '%s\n' "猫听转文字 诊断"
-  printf '%s\n' "time=$(date '+%Y-%m-%d %H:%M:%S')"
-  printf '%s\n' "launcher=$LAUNCHER_VER"
-  printf '%s\n' "arch=$ARCH"
-  sw_vers 2>/dev/null | sed 's/^/sw_vers /' || true
-  printf '%s\n' "here=$HERE"
-  printf '%s\n' "root=$ROOT"
-  printf '%s\n' "resources=$RESOURCES"
-  printf '%s\n' "ls_resources=$(ls "$RESOURCES" 2>/dev/null | tr '\n' ' ')"
-  printf '%s\n' "ls_python=$(ls "$RESOURCES/python" 2>/dev/null | tr '\n' ' ')"
-  printf '%s\n' "uv_file=$(/usr/bin/file -b "$DATA/bin/uv" 2>/dev/null || true)"
-  printf '%s\n' "error=$1"
-  printf '%s\n' "---- log ----"
-  if [[ -f "$LOG" ]]; then
-    grep -viE 'cookie|authorization|token=|password' "$LOG" | tail -n 200
-  else
-    printf '%s\n' "(no log)"
-  fi
-}
-
-write_diag_html() {
-  local txt="$1" html="$2"
-  {
-    cat <<'EOF'
-<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>猫听转文字 · 说明</title>
-<style>
-  body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; margin: 24px; color: #111; }
-  h1 { font-size: 18px; margin: 0 0 8px; }
-  p { color: #555; line-height: 1.5; }
-  button { font-size: 16px; padding: 8px 16px; margin: 8px 12px 16px 0; }
-  textarea { width: 100%; height: 70vh; font: 13px ui-monospace, Menlo, monospace; }
-</style>
-</head>
-<body>
-<h1>猫听转文字 · 说明</h1>
-<p>不会上传到网上。跨设备发给我时，请下载成 .txt 文件再发，不要整段粘贴。</p>
-<p>「下载」文件夹里也有一份「猫听转文字-说明.txt」。</p>
-<p>
-<button type="button" id="dl">下载说明.txt</button>
-<button type="button" id="btn">复制说明</button>
-<span id="ok"></span>
-</p>
-<textarea id="log" readonly>
-EOF
-    sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' "$txt" | sed 's#</textarea>#&lt;/textarea&gt;#g'
-    cat <<'EOF'
-</textarea>
-<script>
-var t = document.getElementById("log");
-var name = "猫听转文字-说明.txt";
-document.getElementById("dl").onclick = function () {
-  var blob = new Blob([t.value], {type: "text/plain;charset=utf-8"});
-  var url = URL.createObjectURL(blob);
-  var a = document.createElement("a");
-  a.href = url;
-  a.download = name;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
-  document.getElementById("ok").textContent = "已开始下载。也可在「下载」文件夹里找同名文件。";
-};
-document.getElementById("btn").onclick = function () {
-  t.focus();
-  t.select();
-  var ok = false;
-  try { ok = document.execCommand("copy"); } catch (e) {}
-  function done() {
-    document.getElementById("btn").textContent = "已复制";
-    document.getElementById("ok").textContent = "可以粘贴了；跨设备请改发 .txt 文件。";
-  }
-  if (ok) { done(); return; }
-  if (navigator.clipboard) {
-    navigator.clipboard.writeText(t.value).then(done).catch(function () {});
-  }
-};
-</script>
-</body>
-</html>
-EOF
-  } >"$html"
+  trap cleanup EXIT
 }
 
 fail() {
   log "ERROR: $*"
-  set_setup_status "没能准备好" "$* 请退出后重新打开。" "$* 请退出后重新打开。"
-  local diag_file="$LOG_DIR/media-transcriber-diag.txt"
-  local diag_html="$LOG_DIR/media-transcriber-diag.html"
-  local diag_dl="$HOME/Downloads/猫听转文字-说明.txt"
-  build_diagnostics "$*" >"$diag_file" 2>/dev/null || true
-  mkdir -p "$HOME/Downloads"
-  cp "$diag_file" "$diag_dl" 2>/dev/null || true
-  write_diag_html "$diag_file" "$diag_html"
-  if first_run_ui_alive; then
-    if ! helper_ready && ! server_pid_alive; then
-      start_bootstrap
-    fi
-    while first_run_ui_alive; do
-      sleep 1
-    done
-    stop_bootstrap
-    exit 1
+  {
+    printf '猫听转文字 · Mac 启动诊断\nlauncher=%s arch=%s\n%s\n' "$LAUNCHER_VER" "$ARCH" "$*"
+    sw_vers
+    grep -viE 'cookie|authorization|token=|password|https?://' "$LOG" | tail -n 80
+  } >"$DIAG"
+  set_setup_status "未能启动" "$*" "$*"
+  if [[ -n "$SPLASH_PID" ]] && kill -0 "$SPLASH_PID" 2>/dev/null; then
+    # Give the helper time to consume the error before releasing the lock.
+    sleep 0.6
+  else
+    /usr/bin/open "$DIAG" >/dev/null 2>&1 || true
   fi
-  stop_bootstrap
-  /usr/bin/open -R "$diag_dl" >/dev/null 2>&1 || true
-  /usr/bin/open -a Safari "$diag_html" >/dev/null 2>&1 \
-    || /usr/bin/open "$diag_html" >/dev/null 2>&1 \
-    || true
   exit 1
 }
 
-have_cmd() { command -v "$1" >/dev/null 2>&1; }
-
-curl_fetch() {
-  local dest="$1"
+run_bounded() {
+  local seconds="$1" pid deadline
   shift
-  local url curl_pid start now elapsed base_title base_message
-  rm -f "$dest"
-  for url in "$@"; do
-    [[ -n "$url" ]] || continue
-    log "fetch $url"
-    base_title="$CURRENT_SETUP_TITLE"
-    base_message="$CURRENT_SETUP_MESSAGE"
-    curl -fL --retry 2 --retry-delay 2 --connect-timeout 20 --max-time "$DOWNLOAD_TIMEOUT_SEC" --speed-limit 1024 --speed-time 45 -o "$dest" "$url" &
-    curl_pid="$!"
-    start="$(date +%s)"
-    while kill -0 "$curl_pid" 2>/dev/null; do
-      now="$(date +%s)"
-      elapsed=$((now - start))
-      set_setup_status "$base_title" "${base_message}已经进行了 ${elapsed} 秒，还在继续。"
-      sleep 2
-    done
-    if wait "$curl_pid"; then
-      return 0
+  "$@" >>"$LOG" 2>&1 &
+  pid=$!
+  deadline=$((SECONDS + seconds))
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+      log "timeout after ${seconds}s: $1"
+      kill "$pid" 2>/dev/null || true
+      sleep 0.3
+      kill -KILL "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      return 124
     fi
-    rm -f "$dest"
+    sleep 0.2
   done
-  return 1
+  wait "$pid"
 }
 
-github_fetch() {
-  local dest="$1"
-  local url="$2"
-  curl_fetch "$dest" \
-    "$url" \
-    "https://ghfast.top/${url}" \
-    "https://ghproxy.net/${url}"
+runtime_works() {
+  local dir="$1"
+  [[ -x "$dir/bin/python3.12" && -x "$dir/bin/ffmpeg" && -x "$dir/bin/ffprobe" ]] || return 1
+  run_bounded 40 "$dir/bin/python3.12" -I -c 'import fastapi, uvicorn, numpy, yt_dlp, webview, WebKit, multipart, requests, bs4, aiofiles
+from importlib.util import find_spec
+assert all(find_spec(name) for name in ("faster_whisper", "ctranslate2", "av", "onnxruntime"))' &&
+    run_bounded 10 "$dir/bin/ffmpeg" -version &&
+    run_bounded 10 "$dir/bin/ffprobe" -version
 }
 
-usable_python() {
-  local p="$1"
-  [[ -n "$p" && -e "$p" ]] || return 1
-  chmod +x "$p" 2>/dev/null || true
-  xattr -d com.apple.quarantine "$p" 2>/dev/null || true
-  log "probe python $p"
-  ls -l@ "$p" >>"$LOG" 2>&1 || true
-  /usr/bin/file "$p" >>"$LOG" 2>&1 || true
-  if "$p" -c 'import sys; print(sys.version)' >>"$LOG" 2>&1; then
-    "$p" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null
-    return $?
+prepare_runtime() {
+  local expected actual old
+  if [[ ! -f "$ARCHIVE" && ! -d "$RESOURCES/offline" && ! -x "$HERE/setup" ]]; then
+    # A script-only Dock update may still live inside a pre-offline .app.
+    if [[ -x "$PY" ]] && runtime_works "$RUNTIME"; then return; fi
+    PY="$DATA/venv/bin/python"
+    export MT_FFMPEG="$DATA/bin/ffmpeg" MT_FFPROBE="$DATA/bin/ffprobe"
+    if [[ -x "$PY" ]] && run_bounded 40 "$PY" -c 'import fastapi, uvicorn, numpy, yt_dlp, webview'; then return; fi
+    fail "旧版应用缺少运行组件。请从 GitHub 下载并完整解压新版 Mac 安装包。"
   fi
-  log "python probe failed status=$?"
-  return 1
-}
-
-copy_tree_clean() {
-  local from="$1" to="$2"
-  rm -rf "$to"
-  if /usr/bin/ditto --norsrc --noextattr --noqtn "$from" "$to" 2>>"$LOG"; then
-    :
-  else
-    mkdir -p "$to"
-    rsync -a "$from/" "$to/"
+  expected="$(cat "$ARCHIVE.sha256" 2>/dev/null)"
+  [[ -s "$ARCHIVE" && "$expected" =~ ^[a-f0-9]{64}$ ]] ||
+    fail "安装包缺少本机运行组件。请重新下载 Mac 版并完整解压。"
+  if [[ "$(cat "$RUNTIME/.installed" 2>/dev/null)" == "$expected" ]] && runtime_works "$RUNTIME"; then
+    log "using installed offline runtime"
+    return
   fi
-  xattr -cr "$to" 2>/dev/null || true
-}
-
-prepare_runtime_python() {
-  local dest="$DATA/runtime"
-  local py="$dest/bin/python3.12"
-  [[ -e "$py" ]] || py="$dest/bin/python3"
-  if usable_python "$py"; then
-    RUNTIME_PY="$py"
-    return 0
+  show_setup "正在检查安装包" "首次打开需要在本机安装组件，无需联网。"
+  log "verify offline runtime $ARCH"
+  actual="$(/usr/bin/shasum -a 256 "$ARCHIVE" | cut -d ' ' -f 1)"
+  [[ "$actual" == "$expected" ]] || fail "安装包校验失败。请重新下载 Mac 版并完整解压。"
+  STAGING="$(mktemp -d "$DATA/.install-XXXXXX")" || fail "无法写入应用数据目录，请检查磁盘空间和访问权限。"
+  show_setup "正在安装本机组件" "正在解压转录引擎和音频工具。"
+  run_bounded 180 /usr/bin/tar -xzf "$ARCHIVE" -C "$STAGING" ||
+    fail "本机组件解压失败。请确保磁盘有至少 2 GB 可用空间，再重新打开。"
+  show_setup "正在检查本机组件" "正在检查转录引擎和音频工具。"
+  runtime_works "$STAGING" || fail "本机组件无法运行。请点「查看诊断」检查具体原因。"
+  printf '%s\n' "$expected" >"$STAGING/.installed" || fail "无法保存本机组件。请检查磁盘空间。"
+  old="$DATA/.previous-$ARCH-$$"
+  if [[ -e "$RUNTIME" ]]; then
+    mv "$RUNTIME" "$old" || fail "无法更新旧运行环境。请退出猫听后重新打开。"
   fi
-
-  local arch_pat="aarch64"
-  [[ "$ARCH" == "x86_64" ]] && arch_pat="x86_64"
-  local src="" d
-  log "look for bundled python arch=$ARCH resources=$RESOURCES"
-  ls -la "$RESOURCES" >>"$LOG" 2>&1 || true
-  ls -la "$RESOURCES/python" >>"$LOG" 2>&1 || true
-  for d in "$RESOURCES"/python/cpython-*-macos-${arch_pat}-none; do
-    [[ -e "$d/bin" ]] || continue
-    if [[ -L "$d" ]]; then continue; fi
-    src="$d"
-  done
-  if [[ -z "$src" ]]; then
-    for d in "$RESOURCES"/python/cpython-*-macos-${arch_pat}-none; do
-      [[ -e "$d/bin" ]] || continue
-      src="$d"
-      break
-    done
+  if ! mv "$STAGING" "$RUNTIME"; then
+    if [[ -d "$old" ]]; then mv "$old" "$RUNTIME"; fi
+    fail "无法保存本机组件。请检查磁盘空间和访问权限。"
   fi
-  if [[ -n "$src" ]]; then
-    log "copy python from $src"
-    copy_tree_clean "$src" "$dest"
-    chmod -R u+x "$dest/bin" 2>/dev/null || true
-    py="$dest/bin/python3.12"
-    [[ -e "$py" ]] || py="$dest/bin/python3"
-    if usable_python "$py"; then
-      RUNTIME_PY="$py"
-      return 0
-    fi
-    log "copied python not usable: $py"
-  else
-    log "no bundled python for $arch_pat"
-  fi
-
-  local tag="20260901" ver="3.12.14" plat="aarch64-apple-darwin"
-  [[ "$ARCH" == "x86_64" ]] && plat="x86_64-apple-darwin"
-  local name="cpython-${ver}+${tag}-${plat}-install_only.tar.gz"
-  local tmp="$DATA/$name"
-  log "download python $name"
-  set_setup_status "正在准备运行环境" "正在下载运行环境，还在继续。"
-  if github_fetch "$tmp" "https://github.com/astral-sh/python-build-standalone/releases/download/${tag}/${name}"; then
-    rm -rf "$DATA/runtime-unpack" "$dest"
-    mkdir -p "$DATA/runtime-unpack"
-    tar -xzf "$tmp" -C "$DATA/runtime-unpack"
-    if [[ -d "$DATA/runtime-unpack/python" ]]; then
-      copy_tree_clean "$DATA/runtime-unpack/python" "$dest"
-    fi
-    rm -rf "$DATA/runtime-unpack" "$tmp"
-    py="$dest/bin/python3.12"
-    [[ -e "$py" ]] || py="$dest/bin/python3"
-    if usable_python "$py"; then
-      RUNTIME_PY="$py"
-      return 0
-    fi
-    log "downloaded python not usable: $py"
-  fi
-  return 1
-}
-
-ensure_uv() {
-  local dest="$DATA/bin/uv"
-  local cand
-  local cands=()
-  if [[ "$ARCH" == "x86_64" ]]; then
-    cands=("$RESOURCES/bin/uv-x86_64" "$RESOURCES/bin/uv")
-  else
-    cands=("$RESOURCES/bin/uv-arm64" "$RESOURCES/bin/uv-aarch64" "$RESOURCES/bin/uv")
-  fi
-  for cand in "${cands[@]}"; do
-    [[ -x "$cand" ]] || continue
-    log "try bundled uv $cand"
-    copy_exec "$cand" "$dest"
-    if runs_here "$dest"; then
-      return 0
-    fi
-    log "bundled uv does not run on arch=$ARCH: $cand"
-    rm -f "$dest"
-  done
-  if runs_here "$dest"; then
-    xattr -cr "$dest" 2>/dev/null || true
-    return 0
-  fi
-  rm -f "$dest"
-  local asset="uv-aarch64-apple-darwin.tar.gz"
-  [[ "$ARCH" == "x86_64" ]] && asset="uv-x86_64-apple-darwin.tar.gz"
-  local tmp="$DATA/uv.tgz"
-  log "download uv $asset"
-  set_setup_status "正在准备运行环境" "正在下载运行环境，还在继续。"
-  if ! github_fetch "$tmp" "https://github.com/astral-sh/uv/releases/latest/download/${asset}"; then
-    log "uv download failed; pip fallback later"
-    return 1
-  fi
-  tar -xzf "$tmp" -C "$DATA/bin"
-  rm -f "$tmp"
-  if [[ ! -x "$dest" ]]; then
-    local found
-    found="$(find "$DATA/bin" -name uv -type f | head -1)"
-    [[ -n "$found" ]] && cp "$found" "$dest"
-  fi
-  chmod +x "$dest" 2>/dev/null || true
-  xattr -cr "$dest" 2>/dev/null || true
-  if runs_here "$dest"; then
-    return 0
-  fi
-  log "downloaded uv does not run"
-  rm -f "$dest"
-  return 1
-}
-
-copy_bundled_ffmpeg() {
-  local name cand
-  local copied=0
-  for name in ffmpeg ffprobe; do
-    if [[ "$ARCH" == "x86_64" ]]; then
-      for cand in "$RESOURCES/bin/${name}-x86_64" "$RESOURCES/bin/${name}-x64" "$RESOURCES/bin/$name"; do
-        [[ -x "$cand" ]] || continue
-        copy_exec "$cand" "$DATA/bin/$name"
-        copied=1
-        break
-      done
-    else
-      for cand in "$RESOURCES/bin/${name}-arm64" "$RESOURCES/bin/${name}-aarch64" "$RESOURCES/bin/$name"; do
-        [[ -x "$cand" ]] || continue
-        copy_exec "$cand" "$DATA/bin/$name"
-        copied=1
-        break
-      done
-    fi
-  done
-  [[ "$copied" == 1 ]] || return 1
-  runs_here "$DATA/bin/ffmpeg" && runs_here "$DATA/bin/ffprobe"
-}
-
-ensure_ffmpeg() {
-  if runs_here "$DATA/bin/ffmpeg" && runs_here "$DATA/bin/ffprobe"; then
-    return 0
-  fi
-  rm -f "$DATA/bin/ffmpeg" "$DATA/bin/ffprobe"
-  set_setup_status "正在准备音频组件" "正在准备音频组件，还在继续。"
-  if copy_bundled_ffmpeg; then
-    log "copied bundled ffmpeg"
-    return 0
-  fi
-  rm -f "$DATA/bin/ffmpeg" "$DATA/bin/ffprobe"
-  if have_cmd ffmpeg && have_cmd ffprobe; then
-    local ff
-    ff="$(command -v ffmpeg)"
-    if [[ "$ff" != "$DATA/bin/ffmpeg" ]] && runs_here "$ff"; then
-      log "using system ffmpeg $ff"
-      return 0
-    fi
-  fi
-  local tag="b6.1.1"
-  local ffname="ffmpeg-darwin-arm64.gz"
-  local fpname="ffprobe-darwin-arm64.gz"
-  [[ "$ARCH" == "x86_64" ]] && ffname="ffmpeg-darwin-x64.gz" && fpname="ffprobe-darwin-x64.gz"
-  log "download ffmpeg"
-  set_setup_status "正在下载音频组件" "正在下载音频组件，还在继续。"
-  github_fetch "$DATA/bin/ffmpeg.gz" \
-    "https://github.com/eugeneware/ffmpeg-static/releases/download/${tag}/${ffname}" \
-    || fail "没法下载音频组件。请检查网络后再打开一次。"
-  github_fetch "$DATA/bin/ffprobe.gz" \
-    "https://github.com/eugeneware/ffmpeg-static/releases/download/${tag}/${fpname}" \
-    || fail "没法下载音频组件。请检查网络后再打开一次。"
-  gunzip -f "$DATA/bin/ffmpeg.gz" "$DATA/bin/ffprobe.gz"
-  chmod +x "$DATA/bin/ffmpeg" "$DATA/bin/ffprobe"
-  if ! runs_here "$DATA/bin/ffmpeg"; then
-    fail "音频组件无法在这台电脑上运行。"
-  fi
+  STAGING=""
+  if [[ -d "$old" ]]; then rm -rf "$old"; fi
+  log "offline runtime installed"
 }
 
 copy_bundled_app() {
   if [[ -d "$RESOURCES/app/backend" ]]; then
-    rsync -a --delete --exclude temp --exclude .venv --exclude cookies.txt \
+    rsync -a --checksum --delete --exclude temp --exclude .venv --exclude cookies.txt \
       "$RESOURCES/app/" "$DATA/app/"
-    return 0
+    return $?
   fi
   return 1
 }
@@ -832,15 +251,20 @@ use_local_app() {
     local bv iv
     bv="$(read_version "$RESOURCES/app/backend/config.py")"
     iv="$(read_version "$DATA/app/backend/config.py")"
-    if version_gt "$bv" "$iv"; then
-      log "copy newer bundled app $bv over $iv"
-      copy_bundled_app || log "bundle copy failed; keep installed"
+    local installed_launcher shipped_launcher rel
+    rel="packaging/macos/Transcriber.app/Contents/MacOS/launcher"
+    installed_launcher="$(launcher_ver_of "$DATA/app/$rel" 2>/dev/null)"
+    shipped_launcher="$(launcher_ver_of "$RESOURCES/app/$rel" 2>/dev/null)"
+    if [[ -z "$iv" ]] || version_gt "$bv" "$iv" ||
+        { [[ "$bv" == "$iv" && -n "$shipped_launcher" ]] && launcher_ver_newer "$shipped_launcher" "$installed_launcher"; }; then
+      log "refresh bundled app $bv over $iv"
+      copy_bundled_app || fail "无法更新程序文件。请检查磁盘空间和访问权限。"
     else
       log "using installed app ${iv:-unknown}"
     fi
     return 0
   fi
-  if [[ -d "$DATA/pending-update/tree/backend" ]]; then
+  if [[ -f "$DATA/pending-update/READY" && -d "$DATA/pending-update/tree/backend" ]]; then
     log "no installed app yet; staged update will supply it"
     mkdir -p "$DATA/app"
     return 0
@@ -938,163 +362,67 @@ install_shipped_launcher() {
   log "installed shipped launcher $best_ver for the next open"
 }
 
-deps_ready() {
-  [[ -x "$DATA/venv/bin/python" ]] || return 1
-  "$DATA/venv/bin/python" -c 'import fastapi, uvicorn, yt_dlp, webview' >/dev/null 2>&1 || return 1
-  if runs_here "$DATA/bin/ffmpeg" && runs_here "$DATA/bin/ffprobe"; then
-    return 0
-  fi
-  if have_cmd ffmpeg && have_cmd ffprobe; then
-    return 0
-  fi
-  return 1
-}
-
-ensure_venv() {
-  local uv="$DATA/bin/uv"
-  if [[ -x "$DATA/venv/bin/python" ]] && ! "$DATA/venv/bin/python" -c 'import sys' 2>/dev/null; then
-    log "drop unusable venv"
-    rm -rf "$DATA/venv"
-  fi
-  if [[ -d "$DATA/venv" && ! -x "$DATA/venv/bin/python" ]]; then
-    log "drop broken venv"
-    rm -rf "$DATA/venv"
-  fi
-  if [[ ! -x "$DATA/venv/bin/python" ]]; then
-    log "create venv"
-    local py=""
-    RUNTIME_PY=""
-    prepare_runtime_python || true
-    py="${RUNTIME_PY:-}"
-    if [[ -z "$py" ]]; then
-      local syspy=""
-      if usable_python /usr/bin/python3; then
-        syspy="/usr/bin/python3"
-      elif have_cmd python3 && usable_python "$(command -v python3)"; then
-        syspy="$(command -v python3)"
-      fi
-      py="$syspy"
-    fi
-    if [[ -z "$py" ]]; then
-      fail "没法准备 Python。请看已打开的说明页。"
-    fi
-    log "venv python=$py"
-    rm -rf "$DATA/venv"
-    if ! "$py" -m venv "$DATA/venv"; then
-      if runs_here "$uv"; then
-        "$uv" venv "$DATA/venv" --python "$py" || fail "没法创建运行环境。"
-      else
-        fail "没法创建运行环境。"
-      fi
-    fi
-  fi
-  if [[ -x "$DATA/venv/bin/python" ]] && "$DATA/venv/bin/python" -c 'import fastapi, uvicorn, yt_dlp, webview' >/dev/null 2>&1; then
-    log "venv ready; skip package install"
-    return 0
-  fi
-  log "install python packages"
-  set_setup_status "正在安装依赖" "正在安装依赖，还在继续。"
-  local req="$DATA/app/requirements.txt"
-  local vpy="$DATA/venv/bin/python"
-  if ! "$vpy" -m pip --version >>"$LOG" 2>&1; then
-    run_with_timeout 120 "正在安装依赖" "正在安装依赖，还在继续。" \
-      "$vpy" -m ensurepip --upgrade || true
-  fi
-  if install_from_req "$req"; then
-    return 0
-  fi
-  if grep -q 'mlx-whisper' "$req" 2>/dev/null; then
-    local stripped="$DATA/requirements-nomlx.txt"
-    grep -v 'mlx-whisper' "$req" >"$stripped"
-    log "retry packages without mlx-whisper"
-    if install_from_req "$stripped"; then
-      return 0
-    fi
-  fi
-  fail "没法安装依赖。请检查网络后再打开一次。"
-}
-
-install_from_req() {
-  local req="$1"
-  local uv="$DATA/bin/uv"
-  local vpy="$DATA/venv/bin/python"
-  local indexes=(
-    "https://mirrors.aliyun.com/pypi/simple/"
-    "https://mirrors.cloud.tencent.com/pypi/simple"
-    "https://pypi.mirrors.ustc.edu.cn/simple/"
-    "https://pypi.tuna.tsinghua.edu.cn/simple"
-    "https://pypi.org/simple"
-  )
-  local idx host deadline remain slice
-  deadline=$(( $(date +%s) + INSTALL_TIMEOUT_SEC ))
-  for idx in "${indexes[@]}"; do
-    remain=$(( deadline - $(date +%s) ))
-    if [[ "$remain" -lt 30 ]]; then
-      log "package install deadline reached"
-      return 1
-    fi
-    slice="$PIP_TIMEOUT_SEC"
-    if [[ "$remain" -lt "$slice" ]]; then
-      slice="$remain"
-    fi
-    host="$(printf '%s' "$idx" | sed -E 's#^https?://##' | cut -d/ -f1)"
-    log "try index $idx req=$(basename "$req")"
-    if runs_here "$uv"; then
-      if run_with_timeout "$slice" "正在安装依赖" "正在安装依赖，还在继续。" \
-        "$uv" pip install --python "$vpy" -r "$req" --index-url "$idx"; then
-        return 0
-      fi
-      log "uv pip failed on $idx"
-    fi
-    remain=$(( deadline - $(date +%s) ))
-    if [[ "$remain" -lt 30 ]]; then
-      log "package install deadline reached"
-      return 1
-    fi
-    slice="$PIP_TIMEOUT_SEC"
-    if [[ "$remain" -lt "$slice" ]]; then
-      slice="$remain"
-    fi
-    if run_with_timeout "$slice" "正在安装依赖" "正在安装依赖，还在继续。" \
-      "$vpy" -m pip install -r "$req" -i "$idx" --trusted-host "$host" --timeout 60 --retries 2; then
-      return 0
-    fi
-    log "pip failed on $idx"
-  done
-  return 1
-}
-
 start_server() {
-  stop_bootstrap
-  if helper_ready; then
-    return 0
+  if helper_ready; then return; fi
+  if /usr/bin/nc -z -G 1 127.0.0.1 "$PORT" >/dev/null 2>&1; then
+    fail "本机服务端口已被占用。请退出旧版猫听和其他占用此端口的程序，再重新打开。"
   fi
-  if [[ -f "$PIDFILE" ]]; then
-    local old
-    old="$(cat "$PIDFILE" 2>/dev/null || true)"
-    if [[ -n "$old" ]] && kill -0 "$old" 2>/dev/null; then
-      log "waiting for pid $old"
-    else
-      rm -f "$PIDFILE"
-    fi
-  fi
-  log "start server"
-  cd "$DATA/app"
-  /usr/bin/nohup "$DATA/venv/bin/python" start.py --prod >>"$LOG" 2>&1 &
-  echo $! >"$PIDFILE"
-  disown $! 2>/dev/null || true
+  log "start server port=$PORT"
+  cd "$DATA/app/backend" || fail "程序文件不完整。请重新解压 Mac 安装包。"
+  /usr/bin/nohup "$PY" -m uvicorn main:app --host 127.0.0.1 --port "$PORT" --workers 1 >>"$LOG" 2>&1 &
+  SERVER_PID=$!
+  echo "$SERVER_PID" >"$PIDFILE"
 }
 
 wait_ready() {
-  local i
-  for i in $(seq 1 90); do
+  local deadline=$((SECONDS + 90))
+  while (( SECONDS < deadline )); do
     if helper_ready; then
+      log "server ready"
       return 0
     fi
-    sleep 1
+    if [[ -n "$SERVER_PID" ]] && ! kill -0 "$SERVER_PID" 2>/dev/null; then
+      wait "$SERVER_PID" 2>/dev/null || true
+      rm -f "$PIDFILE"
+      fail "本机服务在启动时退出。请点「查看诊断」检查具体原因。"
+    fi
+    sleep 0.3
   done
-  log "server still starting after 90s; leaving the window open"
-  return 0
+  if [[ -n "$SERVER_PID" ]]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    rm -f "$PIDFILE"
+  fi
+  fail "本机服务在 90 秒内未能启动。请退出后重新打开，或点「查看诊断」。"
+}
+
+open_desktop_window() {
+  local script="$DATA/app/desktop_window.py" pid deadline old
+  old="$(cat "$DATA/window.pid" 2>/dev/null)"
+  if [[ "$old" =~ ^[0-9]+$ ]] && ps -p "$old" -o command= | grep -Fq "$script"; then
+    kill "$old" 2>/dev/null || true
+  fi
+  rm -f "$WINDOW_MARKER"
+  # The service is already up. Never send a desktop window to a temporary site.
+  MT_WINDOW_READY_FILE="$WINDOW_MARKER" "$PY" "$script" >>"$LOG" 2>&1 &
+  pid=$!
+  echo "$pid" >"$DATA/window.pid"
+  deadline=$((SECONDS + 25))
+  while kill -0 "$pid" 2>/dev/null && (( SECONDS < deadline )); do
+    if [[ "$(cat "$WINDOW_MARKER" 2>/dev/null)" == "$pid" ]]; then
+      log "desktop homepage loaded pid=$pid"
+      finish_setup
+      cleanup
+      trap - EXIT
+      wait "$pid" 2>/dev/null || true
+      return
+    fi
+    sleep 0.25
+  done
+  kill "$pid" 2>/dev/null || true
+  log "desktop window unavailable; open browser"
+  helper_ready || fail "本机服务已退出。请点「查看诊断」检查具体原因。"
+  /usr/bin/open "$LOCAL/?desktop=1" || fail "无法打开转录界面。请检查默认浏览器。"
+  finish_setup
 }
 
 if [[ "$REFRESH_ONLY" == 1 ]]; then
@@ -1102,42 +430,17 @@ if [[ "$REFRESH_ONLY" == 1 ]]; then
   exit 0
 fi
 log "launch begin arch=$ARCH scheme=$SCHEME_LAUNCH launcher=$LAUNCHER_VER resources=$RESOURCES"
-relocate_if_translocated
-if helper_ready; then
-  log "already running scheme=$SCHEME_LAUNCH; reopen window"
-  open_desktop_window force
-  install_shipped_launcher
-  wait_desktop_window
-  exit 0
-fi
 acquire_launch_lock
+show_setup "正在打开猫听转文字" "正在检查本机运行环境。"
 use_local_app
 apply_staged_update
 install_shipped_launcher
-if deps_ready; then
-  # FAST_PATH_START: installed copy, no GitHub, then the usable window.
-  log "start from installed copy"
-  start_server
-  open_desktop_window
-  wait_ready
-  # FAST_PATH_END
-else
-  # SLOW_PATH_START: show a window before any first-run download.
-  log "first-run setup; show window before downloads"
-  set_setup_status "正在准备本机组件" "第一次需要自动下载运行环境，大约几分钟。窗口会一直开着，还在继续。"
-  open_desktop_window
-  set_setup_status "正在准备运行环境" "正在准备运行环境，还在继续。"
-  ensure_uv
-  set_setup_status "正在安装依赖" "正在安装依赖，还在继续。"
-  ensure_venv
-  set_setup_status "正在准备音频组件" "正在准备音频组件，还在继续。"
-  ensure_ffmpeg
-  set_setup_status "正在打开" "本机组件已就绪，正在进入。"
-  start_server
-  wait_ready
-  # SLOW_PATH_END
-fi
-log "launch ok"
-say_ready
-wait_desktop_window
+prepare_runtime
+show_setup "正在启动本机服务" "正在打开转录工具。"
+# FAST_PATH_START: all components are on disk, including on first launch.
+start_server
+wait_ready
+show_setup "正在打开转录界面" "本机服务已就绪。"
+open_desktop_window
+# FAST_PATH_END
 exit 0

@@ -50,7 +50,7 @@ def main() -> None:
         text="第一次需要自动下载运行环境，大约几分钟。窗口会一直开着。",
         font=(family, 16, "normal"),
         bg="#ffffff",
-        fg="#00000099",
+        fg="#666666",
         wraplength=440,
         anchor="w",
         justify="left",

@@ -46,6 +46,8 @@ Cursor 已经打开该仓库就先 git pull 再用；否则先 clone 再打开�
 
 请于 [Releases](https://github.com/hotcatty/media-transcriber/releases/latest) 下载对应系统的压缩包。Mac 有新版本时在应用里弹出说明，点「更新」才下载。Windows 在打开后自动同步。
 
+Mac 版支持 macOS 13 及以上系统。完整解压后，双击「猫听转文字」。首次打开会在本机安装随包提供的组件，首次使用某个语音模型时仍需联网下载该模型。
+
 ## 安全
 
 - **本地桌面版 / Skill 版**：音频、逐字稿、历史记录都在本机，不会发到服务器。
