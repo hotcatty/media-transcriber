@@ -68,12 +68,13 @@ PORT="${MT_PORT:-8766}"
 LOCAL="http://127.0.0.1:${PORT}"
 ARCH="$(uname -m)"
 LOCK="$DATA/launcher.lock"
-LAUNCHER_VER="20261223b"
+LAUNCHER_VER="20261223c"
 STATUS_FILE="$DATA/first-run.json"
 DIAG="$LOG_DIR/media-transcriber-diag.txt"
 RUNTIME="$DATA/mac-runtime-$ARCH"
 ARCHIVE="$RESOURCES/offline/runtime-$ARCH.tar.gz"
 PY="$RUNTIME/bin/python3.12"
+STEP=1
 SPLASH_PID=""
 SERVER_PID=""
 STAGING=""
@@ -104,7 +105,7 @@ helper_ready() {
 
 set_setup_status() {
   # Only fixed messages from this script are written here, never command output.
-  printf '{"title":"%s","message":"%s","error":"%s"}\n' "$1" "$2" "${3:-}" >"$STATUS_FILE.$$" &&
+  printf '{"step":%s,"title":"%s","message":"%s","error":"%s","progress":-1}\n' "$STEP" "$1" "$2" "${3:-}" >"$STATUS_FILE.$$" &&
     mv -f "$STATUS_FILE.$$" "$STATUS_FILE"
 }
 
@@ -147,9 +148,12 @@ fail() {
   {
     printf '猫听转文字 · Mac 启动诊断\nlauncher=%s arch=%s\n%s\n' "$LAUNCHER_VER" "$ARCH" "$*"
     sw_vers
-    grep -viE 'cookie|authorization|token=|password|https?://' "$LOG" | tail -n 80
+    printf 'step=%s\n' "$STEP"
   } >"$DIAG"
-  set_setup_status "未能启动" "$*" "$*"
+  # A failed installer has already supplied a safe package name and error code.
+  if ! grep -qE '"error":[[:space:]]*"[^"]+' "$STATUS_FILE" 2>/dev/null; then
+    set_setup_status "未能启动" "$*" "$*"
+  fi
   if [[ -n "$SPLASH_PID" ]] && kill -0 "$SPLASH_PID" 2>/dev/null; then
     # Give the helper time to consume the error before releasing the lock.
     sleep 0.6
@@ -190,7 +194,8 @@ assert all(find_spec(name) for name in ("faster_whisper", "ctranslate2", "av", "
 }
 
 prepare_runtime() {
-  local expected actual old
+  local expected actual old stamp manifest installed full
+  manifest="$RESOURCES/installer/$ARCH.json"
   if [[ ! -f "$ARCHIVE" && ! -d "$RESOURCES/offline" && ! -x "$HERE/setup" ]]; then
     # A script-only Dock update may still live inside a pre-offline .app.
     if [[ -x "$PY" ]] && runtime_works "$RUNTIME"; then return; fi
@@ -202,21 +207,41 @@ prepare_runtime() {
   expected="$(cat "$ARCHIVE.sha256" 2>/dev/null)"
   [[ -s "$ARCHIVE" && "$expected" =~ ^[a-f0-9]{64}$ ]] ||
     fail "安装包缺少本机运行组件。请重新下载 Mac 版并完整解压。"
-  if [[ "$(cat "$RUNTIME/.installed" 2>/dev/null)" == "$expected" ]] && runtime_works "$RUNTIME"; then
+  stamp="$expected"
+  full="$expected"
+  installed="$(cat "$RUNTIME/.installed" 2>/dev/null)"
+  if [[ -f "$ARCHIVE.manifest" || -d "$RESOURCES/installer" ]]; then
+    [[ -s "$manifest" && -s "$RESOURCES/installer/bootstrap.py" && -s "$ARCHIVE.manifest" ]] ||
+      fail "缺少组件清单，请重新解压 Mac 安装包。"
+    actual="$(/usr/bin/shasum -a 256 "$manifest" | cut -d ' ' -f 1)"
+    [[ "$actual" == "$(cat "$ARCHIVE.manifest")" ]] || fail "组件清单校验失败，请重新下载 Mac 版。"
+    stamp="$expected-$actual"
+    full="$(cat "$ARCHIVE.full" 2>/dev/null)"
+    [[ "$full" =~ ^[a-f0-9]{64}$ ]] || fail "运行环境标识不完整，请重新解压 Mac 安装包。"
+  fi
+  if [[ "$installed" == "$stamp" || "$installed" == "$full" ]] && runtime_works "$RUNTIME"; then
     log "using installed offline runtime"
     return
   fi
-  show_setup "正在检查安装包" "首次打开需要在本机安装组件，无需联网。"
+  STEP=2
+  show_setup "正在检查安装包" "正在校验运行环境和音频工具"
   log "verify offline runtime $ARCH"
   actual="$(/usr/bin/shasum -a 256 "$ARCHIVE" | cut -d ' ' -f 1)"
   [[ "$actual" == "$expected" ]] || fail "安装包校验失败。请重新下载 Mac 版并完整解压。"
   STAGING="$(mktemp -d "$DATA/.install-XXXXXX")" || fail "无法写入应用数据目录，请检查磁盘空间和访问权限。"
-  show_setup "正在安装本机组件" "正在解压转录引擎和音频工具。"
+  show_setup "正在安装本机组件" "正在解压 Python 和音频工具"
   run_bounded 180 /usr/bin/tar -xzf "$ARCHIVE" -C "$STAGING" ||
     fail "本机组件解压失败。请确保磁盘有至少 2 GB 可用空间，再重新打开。"
+  if [[ -f "$manifest" ]]; then
+    STEP=3
+    show_setup "正在下载转录组件" "正在检查已下载的文件"
+    run_bounded 1560 "$STAGING/bin/python3.12" -I "$RESOURCES/installer/bootstrap.py" "$manifest" "$STATUS_FILE" ||
+      fail "转录组件安装失败或超时。请检查网络和磁盘空间后重试。"
+  fi
+  STEP=4
   show_setup "正在检查本机组件" "正在检查转录引擎和音频工具。"
-  runtime_works "$STAGING" || fail "本机组件无法运行。请点「查看诊断」检查具体原因。"
-  printf '%s\n' "$expected" >"$STAGING/.installed" || fail "无法保存本机组件。请检查磁盘空间。"
+  runtime_works "$STAGING" || fail "本机组件无法运行。请重试或发送诊断。"
+  printf '%s\n' "$stamp" >"$STAGING/.installed" || fail "无法保存本机组件。请检查磁盘空间。"
   old="$DATA/.previous-$ARCH-$$"
   if [[ -e "$RUNTIME" ]]; then
     mv "$RUNTIME" "$old" || fail "无法更新旧运行环境。请退出猫听后重新打开。"
@@ -384,7 +409,7 @@ wait_ready() {
     if [[ -n "$SERVER_PID" ]] && ! kill -0 "$SERVER_PID" 2>/dev/null; then
       wait "$SERVER_PID" 2>/dev/null || true
       rm -f "$PIDFILE"
-      fail "本机服务在启动时退出。请点「查看诊断」检查具体原因。"
+      fail "本机服务在启动时退出。请重试或发送诊断。"
     fi
     sleep 0.3
   done
@@ -392,7 +417,7 @@ wait_ready() {
     kill "$SERVER_PID" 2>/dev/null || true
     rm -f "$PIDFILE"
   fi
-  fail "本机服务在 90 秒内未能启动。请退出后重新打开，或点「查看诊断」。"
+  fail "本机服务在 90 秒内未能启动。请重试或发送诊断。"
 }
 
 open_desktop_window() {
@@ -420,7 +445,7 @@ open_desktop_window() {
   done
   kill "$pid" 2>/dev/null || true
   log "desktop window unavailable; open browser"
-  helper_ready || fail "本机服务已退出。请点「查看诊断」检查具体原因。"
+  helper_ready || fail "本机服务已退出。请重试或发送诊断。"
   /usr/bin/open "$LOCAL/?desktop=1" || fail "无法打开转录界面。请检查默认浏览器。"
   finish_setup
 }
@@ -436,10 +461,12 @@ use_local_app
 apply_staged_update
 install_shipped_launcher
 prepare_runtime
+STEP=5
 show_setup "正在启动本机服务" "正在打开转录工具。"
-# FAST_PATH_START: all components are on disk, including on first launch.
+# FAST_PATH_START: all required components are now on disk.
 start_server
 wait_ready
+STEP=6
 show_setup "正在打开转录界面" "本机服务已就绪。"
 open_desktop_window
 # FAST_PATH_END

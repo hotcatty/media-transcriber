@@ -25,7 +25,7 @@ function Write-Log([string]$Message) {
 # first stderr line into a terminating error, even with 2> or *>.
 function Invoke-PythonProbe([string]$Python, [string]$Probe) {
     $errFile = Join-Path $LogDir "probe-$PID.err"
-    $process = Start-Process -FilePath $Python -ArgumentList "-I -c `"$Probe`"" -NoNewWindow -PassThru -RedirectStandardError $errFile -RedirectStandardOutput (Join-Path $LogDir "probe-$PID.out")
+    $process = Start-Process -FilePath $Python -ArgumentList "-X utf8 -I -c `"$Probe`"" -NoNewWindow -PassThru -RedirectStandardError $errFile -RedirectStandardOutput (Join-Path $LogDir "probe-$PID.out")
     if (-not $process.WaitForExit(40000)) {
         [void](Invoke-Logged "taskkill.exe" @("/PID", [string]$process.Id, "/T", "/F"))
         Write-Log "Python probe timed out"
@@ -390,7 +390,7 @@ function Find-BundledPython {
 function Test-PythonWorks([string]$Python) {
     if (-not (Test-Path -LiteralPath $Python)) { return $false }
     # The Windows venv redirector can exist while its base Python is gone.
-    return (Invoke-PythonProbe $Python "import sys, encodings; print(sys.executable)") -eq 0
+    return (Invoke-PythonProbe $Python "import sys, encodings; assert sys.executable") -eq 0
 }
 
 function Install-BundledPython {
@@ -449,7 +449,7 @@ function Ensure-Venv {
     $status = Join-Path $Data "first-run.json"
     Set-Setup 3 "正在下载转录组件" "正在检查已下载的文件"
     Write-Log "install pinned Windows packages"
-    $argsText = "-I `"$installer`" `"$manifest`" `"$status`""
+    $argsText = "-X utf8 -I `"$installer`" `"$manifest`" `"$status`""
     $worker = Start-Process -FilePath $py -ArgumentList $argsText -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $LogDir "install.out.log") -RedirectStandardError (Join-Path $LogDir "install.err.log")
     if (-not $worker.WaitForExit(1560000)) {
         [void](Invoke-Logged "taskkill.exe" @("/PID", [string]$worker.Id, "/T", "/F"))

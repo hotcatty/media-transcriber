@@ -148,7 +148,7 @@ class Installer:
                 wheels.append("./" + file.name)
         self.report(step=4, title="正在安装转录组件", message="正在解压已校验的文件", progress=-1)
         script = "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('pip',run_name='__main__')"
-        args = [sys.executable, "-I", "-c", script, str(pip), "--isolated", "install",
+        args = [sys.executable, "-X", "utf8", "-I", "-c", script, str(pip), "--isolated", "install",
                 "--disable-pip-version-check", "--no-index", "--no-deps", "--force-reinstall",
                 "--no-compile", "--no-warn-script-location", "--no-cache-dir", *wheels]
         if sys.platform == "darwin":

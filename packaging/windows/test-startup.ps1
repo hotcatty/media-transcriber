@@ -87,11 +87,30 @@ foreach ($mode in @('ready', 'preparing', 'hang', 'partial')) {
     } finally { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
 }
 
-$Root = $PSScriptRoot
+# Use the full release layout, with the repaired files layered over the same package.
+$unpack = Join-Path $testRoot 'download'
+Expand-Archive (Join-Path $repo 'ci-package\MediaTranscriber-windows.zip') $unpack
+$Root = Join-Path $unpack 'media-transcriber'
+Copy-Item (Join-Path $PSScriptRoot 'launcher.ps1') $Root -Force
+Copy-Item (Join-Path $PSScriptRoot 'SetupView.cs') $Root -Force
+Copy-Item (Join-Path $PSScriptRoot 'setup-window.ps1') $Root -Force
+$inst = Join-Path $Root 'installer'
+New-Item -ItemType Directory -Force $inst | Out-Null
+foreach ($file in @('windows.json', 'bootstrap.py', 'cat.json')) {
+    Copy-Item (Join-Path $repo "packaging\installer\$file") $inst -Force
+}
+Copy-Item (Join-Path $repo 'README.md') (Join-Path $Root 'app') -Force
+Copy-Item (Join-Path $repo 'desktop_window.py') (Join-Path $Root 'app') -Force
+Copy-Item (Join-Path $repo 'static\img\space-bg.jpg') (Join-Path $Root 'app\static\img') -Force
 Set-Setup 3 "正在下载转录组件" "已校验 12 / 54 个"
 Open-PreparationWindow
 try {
-    Start-Sleep -Seconds 3
+    for ($i = 0; $i -lt 45; $i++) {
+        Start-Sleep -Milliseconds 300
+        $script:SplashProcess.Refresh()
+        if ($script:SplashProcess.HasExited -or $script:SplashProcess.MainWindowHandle -ne [IntPtr]::Zero) { break }
+    }
+    Start-Sleep -Milliseconds 750
     $script:SplashProcess.Refresh()
     Assert (-not $script:SplashProcess.HasExited) 'native preparation window is alive'
     $hwnd = $script:SplashProcess.MainWindowHandle
@@ -112,8 +131,17 @@ try {
         $graphics.Dispose()
         $image.Dispose()
     }
-    Assert ($null -ne (Get-SetupControl "保存诊断")) 'save action available during setup'
+    function Press-SetupButton($name) {
+        $control = Get-SetupControl $name
+        Assert ($null -ne $control) "$name is present"
+        [void][WindowProbe]::SendMessage([IntPtr]$control.Current.NativeWindowHandle, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+        Start-Sleep -Milliseconds 450
+    }
     Save-SetupShot 'setup'
+    Assert ($null -eq (Get-SetupControl "复制诊断")) 'feedback actions hidden on main window'
+    Press-SetupButton "?"
+    Assert ($null -ne (Get-SetupControl "保存诊断")) 'save action available during setup'
+    Save-SetupShot 'setup-help'
     $copy = Get-SetupControl "复制诊断"
     # WinForms on .NET Framework does not always provide an InvokePattern.
     $button = [IntPtr]$copy.Current.NativeWindowHandle
@@ -122,6 +150,7 @@ try {
     Start-Sleep -Milliseconds 500
     $report = Get-Clipboard -Raw
     Assert ($report.Contains("12 / 54") -and -not $report.Contains($Data)) 'live diagnostics copied without paths'
+    Press-SetupButton "×"
     Set-Setup 3 "正在下载转录组件" "已校验 12 / 54 个" "下载失败，请检查网络后重试。" "curl=28"
     Start-Sleep -Seconds 1
     Assert ($null -ne (Get-SetupControl "重试")) 'retry action available on failure'
@@ -133,19 +162,6 @@ try {
     Write-Host 'PASS: preparation window does not reserve backend port'
 } finally { Stop-Splash }
 
-# Use the full release layout, with the repaired files layered over the same package.
-$unpack = Join-Path $testRoot 'download'
-Expand-Archive (Join-Path $repo 'ci-package\MediaTranscriber-windows.zip') $unpack
-$Root = Join-Path $unpack 'media-transcriber'
-Copy-Item (Join-Path $PSScriptRoot 'launcher.ps1') $Root -Force
-Copy-Item (Join-Path $PSScriptRoot 'setup-window.ps1') $Root -Force
-$inst = Join-Path $Root 'installer'
-New-Item -ItemType Directory -Force $inst | Out-Null
-foreach ($file in @('windows.json', 'bootstrap.py')) {
-    Copy-Item (Join-Path $repo "packaging\installer\$file") $inst -Force
-}
-Copy-Item (Join-Path $repo 'README.md') (Join-Path $Root 'app') -Force
-Copy-Item (Join-Path $repo 'desktop_window.py') (Join-Path $Root 'app') -Force
 Use-LocalApp
 Set-Content (Join-Path $Data 'app\desktop_window.py') 'raise RuntimeError("stale same-version file")'
 Use-LocalApp

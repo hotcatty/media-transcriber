@@ -15,8 +15,8 @@ mkdir -p "$APP/app" "$APP/bin"
 cp "$ROOT/packaging/windows/start.bat" "$APP/"
 cp "$ROOT/packaging/windows/launcher.ps1" "$APP/"
 mkdir -p "$APP/installer"
-cp "$ROOT/packaging/installer/"{windows.json,bootstrap.py} "$APP/installer/"
-cp "$ROOT/packaging/windows/setup-window.ps1" "$APP/"
+cp "$ROOT/packaging/installer/"{windows.json,bootstrap.py,cat.json} "$APP/installer/"
+cp "$ROOT/packaging/windows/SetupView.cs" "$ROOT/packaging/windows/setup-window.ps1" "$APP/"
 cp "$ROOT/packaging/windows/app.ico" "$APP/"
 python3 - "$APP/start.bat" "$APP/launcher.ps1" <<'PY'
 import sys

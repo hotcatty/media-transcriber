@@ -1,4 +1,4 @@
-"""Exercise the packaged Mac app with an isolated HOME, port and no package indexes."""
+"""Exercise the packaged Mac app with isolated HOME, forced network failure and restart."""
 import json
 import os
 from pathlib import Path
@@ -30,18 +30,35 @@ def launch(bundle, home, expected):
                PIP_NO_INDEX="1", HF_HUB_OFFLINE="1", http_proxy="http://127.0.0.1:1",
                https_proxy="http://127.0.0.1:1", NO_PROXY="", no_proxy="",
                PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+    if expected == "clean light install":
+        for key in ("http_proxy", "https_proxy", "no_proxy", "NO_PROXY"):
+            env.pop(key, None)
+    steps = set()
+    progress = set()
     start = time.monotonic()
     proc = subprocess.Popen([str(bundle / "Contents/MacOS/launcher")], env=env,
                             cwd=home, start_new_session=True)
     last = None
     try:
-        while time.monotonic() - start < 180:
+        while time.monotonic() - start < (1540 if expected == "clean light install" else 180):
             if status.exists():
                 state = json.loads(status.read_text())
+                steps.add(state.get("step"))
+                if state.get("step") == 3:
+                    progress.add(state.get("progress"))
                 if state.get("title") != last:
                     last = state.get("title")
                     print(f"{time.monotonic()-start:.1f}s {last or 'done'}", flush=True)
                 if state.get("error"):
+                    if expected == "offline":
+                        assert proc.wait(timeout=8) == 1
+                        assert "curl=" in state["events"] and "下载" in state["error"]
+                        diag = home / "Library/Logs/media-transcriber-diag.txt"
+                        time.sleep(1)
+                        report = diag.read_text()
+                        assert "curl=" in report and str(home) not in report and "http" not in report, report
+                        print("PASS offline failure, automatic source switching and safe report", flush=True)
+                        return
                     if expected == "error":
                         assert proc.wait(timeout=6) == 1
                         assert "校验失败" in state["error"]
@@ -50,7 +67,10 @@ def launch(bundle, home, expected):
                         return
                     raise RuntimeError(state["error"])
                 if state.get("done") and marker.is_file():
-                    assert expected != "error"
+                    assert expected not in ("error", "offline")
+                    if expected == "clean light install":
+                        assert {2,3,4,5,6}.issubset(steps) and len(progress) >= 3, (steps, progress)
+                        print(f"PASS {len(progress)} real download progress updates", flush=True)
                     assert int(marker.read_text()) == int((data / "window.pid").read_text())
                     assert proc.poll() is None
                     with opener.open(origin + "/api/ping", timeout=4) as response:
@@ -91,7 +111,11 @@ with tempfile.TemporaryDirectory(prefix="猫听 Mac ") as directory:
     subprocess.run(["ditto", "-x", "-k", str(archive), str(work / "Downloads")], check=True)
     bundle = work / "Downloads/猫听转文字.app"
     data = home / "Library/Application Support/media-transcriber"
-    launch(bundle, home, "clean offline install")
+    if (bundle / "Contents/Resources/installer").exists():
+        launch(bundle, home, "offline")
+        launch(bundle, home, "clean light install")
+    else:
+        launch(bundle, home, "clean offline install")
     assert "offline runtime installed" in (home / "Library/Logs/media-transcriber.log").read_text()
     (data / "temp").mkdir(exist_ok=True)
     (data / "temp/example.txt").write_text("test transcript")
