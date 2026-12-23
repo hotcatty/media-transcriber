@@ -21,23 +21,43 @@ function Write-Log([string]$Message) {
     Add-Content -Path $Log -Value $line -Encoding UTF8
 }
 
-# Continue must be set before any stderr redirect. PS 5.1 + Stop turns the
-# first stderr line into a terminating error, even with 2> or *>.
-function Invoke-PythonProbe([string]$Python, [string]$Probe) {
-    $errFile = Join-Path $LogDir "probe-$PID.err"
-    $process = Start-Process -FilePath $Python -ArgumentList "-X utf8 -I -c `"$Probe`"" -NoNewWindow -PassThru -RedirectStandardError $errFile -RedirectStandardOutput (Join-Path $LogDir "probe-$PID.out")
-    if (-not $process.WaitForExit(40000)) {
-        [void](Invoke-Logged "taskkill.exe" @("/PID", [string]$process.Id, "/T", "/F"))
-        Write-Log "Python probe timed out"
-        return 124
-    }
-    $process.WaitForExit()
-    if ($process.ExitCode -ne 0) {
-        Write-Log (Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)
-    }
-    return $process.ExitCode
+# A PS 5.1 Start-Process object can return a null ExitCode even after it
+# finished. Own the process handle and drain both pipes before reading the code.
+function Invoke-BoundedPython([string]$Python, [string]$Arguments, [int]$Timeout, [string]$Kind) {
+    $proc = New-Object Diagnostics.Process
+    $proc.StartInfo.FileName = $Python
+    $proc.StartInfo.Arguments = "-X utf8 -I $Arguments"
+    $proc.StartInfo.CreateNoWindow = $true
+    $proc.StartInfo.UseShellExecute = $false
+    $proc.StartInfo.RedirectStandardError = $true
+    $proc.StartInfo.RedirectStandardOutput = $true
+    $proc.StartInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $proc.StartInfo.StandardErrorEncoding = [Text.Encoding]::UTF8
+    try {
+        [void]$proc.Start()
+        $stderr = $proc.StandardError.ReadToEndAsync()
+        $stdout = $proc.StandardOutput.ReadToEndAsync()
+        if (-not $proc.WaitForExit($Timeout)) {
+            [void](Invoke-Logged "taskkill.exe" @("/PID", [string]$proc.Id, "/T", "/F"))
+            Write-Log "$Kind timed out"
+            return 124
+        }
+        $exit = $proc.ExitCode
+        if ($Kind -eq 'install') {
+            [IO.File]::WriteAllText((Join-Path $LogDir "install.err.log"), $stderr.Result)
+            [IO.File]::WriteAllText((Join-Path $LogDir "install.out.log"), $stdout.Result)
+        }
+        if ($exit -ne 0) { Write-Log "$Kind code=$exit $($stderr.Result)" }
+        return $exit
+    } finally { $proc.Dispose() }
 }
 
+function Invoke-PythonProbe([string]$Python, [string]$Probe) {
+    return Invoke-BoundedPython $Python "-c `"$Probe`"" 40000 "probe"
+}
+
+# Continue must be set before any stderr redirect. PS 5.1 + Stop turns the
+# first stderr line into a terminating error, even with 2> or *>.
 function Invoke-Logged([string]$File, [string[]]$ArgumentList) {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
@@ -449,14 +469,10 @@ function Ensure-Venv {
     $status = Join-Path $Data "first-run.json"
     Set-Setup 3 "正在下载转录组件" "正在检查已下载的文件"
     Write-Log "install pinned Windows packages"
-    $argsText = "-X utf8 -I `"$installer`" `"$manifest`" `"$status`""
-    $worker = Start-Process -FilePath $py -ArgumentList $argsText -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $LogDir "install.out.log") -RedirectStandardError (Join-Path $LogDir "install.err.log")
-    if (-not $worker.WaitForExit(1560000)) {
-        [void](Invoke-Logged "taskkill.exe" @("/PID", [string]$worker.Id, "/T", "/F"))
-        Fail "安装超时，请检查网络和磁盘空间后重试。"
-    }
-    $worker.WaitForExit()
-    if ($worker.ExitCode -ne 0) { Fail "转录组件安装失败，请在安装窗口查看详情。" "installer=$($worker.ExitCode)" }
+    $argsText = "`"$installer`" `"$manifest`" `"$status`""
+    $code = Invoke-BoundedPython $py $argsText 1560000 "install"
+    if ($code -eq 124) { Fail "安装超时，请检查网络和磁盘空间后重试。" }
+    if ($code -ne 0) { Fail "转录组件安装失败，请在安装窗口查看详情。" "installer=$code" }
     Set-Setup 4 "正在检查转录组件" "正在验证运行环境"
     $code = Invoke-PythonProbe $py "import fastapi, uvicorn, yt_dlp, webview, requests, bs4, numpy, multipart, aiofiles"
     if ($code -ne 0) { Fail "无法加载已安装的转录组件，请重试或发送诊断。" "import=$code" }

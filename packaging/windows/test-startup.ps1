@@ -102,7 +102,10 @@ foreach ($file in @('windows.json', 'bootstrap.py', 'cat.json')) {
 Copy-Item (Join-Path $repo 'README.md') (Join-Path $Root 'app') -Force
 Copy-Item (Join-Path $repo 'desktop_window.py') (Join-Path $Root 'app') -Force
 Copy-Item (Join-Path $repo 'static\img\space-bg.jpg') (Join-Path $Root 'app\static\img') -Force
-Set-Setup 3 "正在下载转录组件" "已校验 12 / 54 个"
+$sample = @{step=3;title="正在下载转录组件";progress=42;message="41.4 / 98.6 MB    ·    已校验 12 / 54 个`nPyPI · numpy"} | ConvertTo-Json
+[IO.File]::WriteAllText((Join-Path $Data 'first-run.json'), $sample)
+Assert ((Invoke-PythonProbe $python 'import sys; assert sys.executable') -eq 0) 'a successful probe reports exit code zero'
+Assert ((Invoke-PythonProbe $python 'import sys; sys.exit(7)') -eq 7) 'a failed probe retains its exit code'
 Open-PreparationWindow
 try {
     for ($i = 0; $i -lt 45; $i++) {

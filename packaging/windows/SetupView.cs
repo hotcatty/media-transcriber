@@ -99,7 +99,7 @@ public class SetupButton : Button {
     public SetupButton() {
         FlatStyle = FlatStyle.Flat;
         FlatAppearance.BorderSize = 0;
-        BackColor = Color.Transparent;
+        BackColor = Color.White;
         Cursor = Cursors.Hand;
         Font = new Font("Microsoft YaHei UI",16,FontStyle.Regular,GraphicsUnit.Pixel);
     }
@@ -107,6 +107,7 @@ public class SetupButton : Button {
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         bool help = Text == "?";
+        g.Clear(help ? Color.Black : Color.White);
         if (help) {
             using (var pen = new Pen(Color.White,1.6f)) g.DrawEllipse(pen,7,7,22,22);
         } else if (Text != "×") {
