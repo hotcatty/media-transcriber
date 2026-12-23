@@ -14,6 +14,9 @@ mkdir -p "$APP/app" "$APP/bin"
 
 cp "$ROOT/packaging/windows/start.bat" "$APP/"
 cp "$ROOT/packaging/windows/launcher.ps1" "$APP/"
+mkdir -p "$APP/installer"
+cp "$ROOT/packaging/installer/"{windows.json,bootstrap.py} "$APP/installer/"
+cp "$ROOT/packaging/windows/setup-window.ps1" "$APP/"
 cp "$ROOT/packaging/windows/app.ico" "$APP/"
 python3 - "$APP/start.bat" "$APP/launcher.ps1" <<'PY'
 import sys
@@ -59,12 +62,12 @@ echo "download windows ffmpeg"
 if [[ ! -s "$DIST/ffmpeg.gz" ]]; then
   curl -fL --retry 5 --retry-all-errors --retry-delay 2 -o "$DIST/ffmpeg.gz" \
     "https://github.com/eugeneware/ffmpeg-static/releases/download/${TAG}/ffmpeg-win32-x64.gz" \
-    || echo "warning: could not download ffmpeg; runtime will fetch it" >&2
+    || echo "could not download ffmpeg" >&2
 fi
 if [[ ! -s "$DIST/ffprobe.gz" ]]; then
   curl -fL --retry 5 --retry-all-errors --retry-delay 2 -o "$DIST/ffprobe.gz" \
     "https://github.com/eugeneware/ffmpeg-static/releases/download/${TAG}/ffprobe-win32-x64.gz" \
-    || echo "warning: could not download ffprobe; runtime will fetch it" >&2
+    || echo "could not download ffprobe" >&2
 fi
 python3 - "$DIST" "$APP/bin" <<'PY'
 import gzip, shutil, sys
@@ -81,7 +84,7 @@ for name in ("ffmpeg", "ffprobe"):
     with gzip.open(src, "rb") as f_in, open(dest, "wb") as f_out:
         shutil.copyfileobj(f_in, f_out)
 if missing:
-    print("warning: skip bundling " + ", ".join(missing) + "; runtime will download")
+    raise SystemExit("Missing " + ", ".join(missing))
 else:
     print("wrote ffmpeg/ffprobe")
 PY
@@ -97,15 +100,19 @@ if [[ -n "${UV_BIN}" ]]; then
   export UV_PYTHON_INSTALL_DIR="$APP/python"
   export UV_PYTHON_INSTALL_MIRROR="${UV_PYTHON_INSTALL_MIRROR:-https://cdn.npmmirror.com/binaries/python-build-standalone}"
   mkdir -p "$UV_PYTHON_INSTALL_DIR"
-  echo "try bundling windows cpython (best-effort)"
+  echo "bundle windows cpython"
   if ! "$UV_BIN" python install cpython-3.12-windows-x86_64-none; then
-    echo "warning: could not bundle Windows python; runtime will use the mirror" >&2
+    echo "could not bundle Windows python" >&2
     rm -rf "$UV_PYTHON_INSTALL_DIR"
   elif [[ -z "$(find "$UV_PYTHON_INSTALL_DIR" -type f 2>/dev/null | head -1)" ]]; then
     rm -rf "$UV_PYTHON_INSTALL_DIR"
   fi
 fi
 
+[[ -n "$(find "$APP/python" -name python.exe -type f | head -1)" && -s "$APP/bin/ffmpeg.exe" && -s "$APP/bin/ffprobe.exe" ]] || {
+  echo "Incomplete Windows base runtime" >&2
+  exit 1
+}
 (
   cd "$STAGE"
   rm -f "$ZIP"

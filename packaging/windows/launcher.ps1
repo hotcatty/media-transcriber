@@ -23,6 +23,21 @@ function Write-Log([string]$Message) {
 
 # Continue must be set before any stderr redirect. PS 5.1 + Stop turns the
 # first stderr line into a terminating error, even with 2> or *>.
+function Invoke-PythonProbe([string]$Python, [string]$Probe) {
+    $errFile = Join-Path $LogDir "probe-$PID.err"
+    $process = Start-Process -FilePath $Python -ArgumentList "-I -c `"$Probe`"" -NoNewWindow -PassThru -RedirectStandardError $errFile -RedirectStandardOutput (Join-Path $LogDir "probe-$PID.out")
+    if (-not $process.WaitForExit(40000)) {
+        [void](Invoke-Logged "taskkill.exe" @("/PID", [string]$process.Id, "/T", "/F"))
+        Write-Log "Python probe timed out"
+        return 124
+    }
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) {
+        Write-Log (Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)
+    }
+    return $process.ExitCode
+}
+
 function Invoke-Logged([string]$File, [string[]]$ArgumentList) {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
@@ -47,119 +62,37 @@ function Invoke-Logged([string]$File, [string[]]$ArgumentList) {
     return [int]$code
 }
 
-function Show-Alert([string]$Message) {
-    Add-Type -AssemblyName System.Windows.Forms | Out-Null
-    [System.Windows.Forms.MessageBox]::Show($Message, "猫听转文字") | Out-Null
+function Set-Setup([int]$Step, [string]$Title, [string]$Message, [string]$Problem = "", [string]$Events = "") {
+    $script:CurrentStep = $Step
+    $script:CurrentTitle = $Title
+    $script:CurrentMessage = $Message
+    $file = Join-Path $Data "first-run.json"
+    $json = @{ step=$Step; title=$Title; message=$Message; progress=-1; error=$Problem; events=$Events } | ConvertTo-Json -Compress
+    $tmp = "$file.$PID.tmp"
+    [IO.File]::WriteAllText($tmp, $json)
+    for ($i = 0; $i -lt 10; $i++) {
+        try {
+            if ([IO.File]::Exists($file)) { [IO.File]::Replace($tmp, $file, "$tmp.bak", $true) }
+            else { [IO.File]::Move($tmp, $file) }
+            Remove-Item -LiteralPath "$tmp.bak" -Force -ErrorAction SilentlyContinue
+            return
+        } catch { if ($i -eq 9) { throw }; Start-Sleep -Milliseconds 50 }
+    }
 }
 
-function Copy-Diagnostics([string]$Message) {
-    $lines = @(
-        "猫听转文字 诊断",
-        "time=$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
-        "launcher=windows-20261202a",
-        "os=$([Environment]::OSVersion.VersionString)",
-        "root=$Root",
-        "error=$Message",
-        "---- log ----"
-    )
-    if (Test-Path $Log) {
-        $lines += Get-Content $Log -Tail 160 -ErrorAction SilentlyContinue |
-            Where-Object { $_ -notmatch '(?i)cookie|authorization|token=|password' }
-    } else {
-        $lines += "(no log)"
-    }
-    foreach ($name in @("server.err.log", "server.out.log", "window.err.log", "window.out.log")) {
-        $path = Join-Path $LogDir $name
-        if (Test-Path $path) {
-            $lines += "---- $name ----"
-            $lines += Get-Content $path -Tail 60 -ErrorAction SilentlyContinue |
-                Where-Object { $_ -notmatch '(?i)cookie|authorization|token=|password' }
-        }
-    }
-    $text = $lines -join "`r`n"
-    $diag = Join-Path $LogDir "media-transcriber-diag.txt"
-    Set-Content -Path $diag -Value $text -Encoding UTF8
-    $downloads = Join-Path ([Environment]::GetFolderPath("UserProfile")) "Downloads"
-    if (-not (Test-Path $downloads)) {
-        New-Item -ItemType Directory -Force -Path $downloads | Out-Null
-    }
-    $dl = Join-Path $downloads "猫听转文字-说明.txt"
-    Set-Content -Path $dl -Value $text -Encoding UTF8
-    try {
-        Set-Clipboard -Value $text
-    } catch { }
-}
-
-function Show-DiagWindow([string]$Text) {
-    Add-Type -AssemblyName System.Windows.Forms | Out-Null
-    Add-Type -AssemblyName System.Drawing | Out-Null
-    $form = New-Object System.Windows.Forms.Form
-    $form.Text = "猫听转文字 · 说明"
-    $form.Width = 720
-    $form.Height = 560
-    $form.StartPosition = "CenterScreen"
-    $panel = New-Object System.Windows.Forms.Panel
-    $panel.Dock = "Bottom"
-    $panel.Height = 44
-    $save = New-Object System.Windows.Forms.Button
-    $save.Text = "下载说明.txt"
-    $save.Width = 140
-    $save.Height = 32
-    $save.Left = 8
-    $save.Top = 6
-    $btn = New-Object System.Windows.Forms.Button
-    $btn.Text = "复制说明"
-    $btn.Width = 120
-    $btn.Height = 32
-    $btn.Left = 156
-    $btn.Top = 6
-    $box = New-Object System.Windows.Forms.TextBox
-    $box.Multiline = $true
-    $box.ScrollBars = "Both"
-    $box.ReadOnly = $true
-    $box.Dock = "Fill"
-    $box.Font = New-Object System.Drawing.Font("Consolas", 10)
-    $box.WordWrap = $false
-    $box.Text = $Text
-    $btn.Tag = $box
-    $save.Tag = $box
-    $btn.Add_Click({
-        $src = $this.Tag
-        Set-Clipboard -Value $src.Text
-        $this.Text = "已复制"
-    })
-    $save.Add_Click({
-        $src = $this.Tag
-        $dlg = New-Object System.Windows.Forms.SaveFileDialog
-        $dlg.Filter = "Text (*.txt)|*.txt"
-        $dlg.FileName = "猫听转文字-说明.txt"
-        $dlg.InitialDirectory = Join-Path ([Environment]::GetFolderPath("UserProfile")) "Downloads"
-        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-            [IO.File]::WriteAllText($dlg.FileName, $src.Text, [Text.UTF8Encoding]::new($false))
-            $this.Text = "已保存"
-        }
-    })
-    $panel.Controls.Add($save)
-    $panel.Controls.Add($btn)
-    $form.Controls.Add($box)
-    $form.Controls.Add($panel)
-    [void]$form.ShowDialog()
-}
-
-function Fail([string]$Message) {
+function Fail([string]$Message, [string]$Events = "") {
     $script:DidFail = $true
-    Write-Host ""
     Write-Host "启动失败：$Message"
-    try { Write-Log "ERROR: $Message" } catch {}
-    try { Stop-Splash } catch {}
-    try { Copy-Diagnostics $Message } catch {}
+    try { Write-Log "ERROR: $Message $Events" } catch {}
     try {
-        $diag = Join-Path $LogDir "media-transcriber-diag.txt"
-        $text = if (Test-Path $diag) { Get-Content $diag -Raw -Encoding UTF8 } else { $Message }
-        Show-DiagWindow $text
-    } catch {
-        Write-Host "没法弹出说明窗口。"
-    }
+        $file = Join-Path $Data "first-run.json"
+        $state = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+        if (-not $state.error) { Set-Setup $state.step $state.title $state.message $Message "$($state.events) $Events" }
+        if (-not $script:SplashProcess -or $script:SplashProcess.HasExited) { Open-PreparationWindow }
+        Start-Sleep -Milliseconds 400
+        if ($script:SplashProcess -and -not $script:SplashProcess.HasExited) { exit 0 }
+    } catch {}
+    Write-Host "请将以上提示发到微信 edecev2009。"
     exit 1
 }
 
@@ -197,25 +130,12 @@ function Test-ServerPidAlive {
 # A separate native preparation window needs neither Python nor a listening port.
 # In particular, there is no HttpListener/runspace to stop before starting uvicorn.
 function Open-PreparationWindow {
-    $code = @'
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$form = New-Object System.Windows.Forms.Form
-$form.Text = "猫听转文字"
-$form.Size = New-Object System.Drawing.Size(640, 280)
-$form.StartPosition = "CenterScreen"
-$label = New-Object System.Windows.Forms.Label
-$label.Dock = "Fill"
-$label.TextAlign = "MiddleCenter"
-$label.Font = New-Object System.Drawing.Font("Microsoft YaHei", 13)
-$label.Text = "正在准备本机组件…`r`n第一次启动需要几分钟，准备好后会自动进入。"
-$form.Controls.Add($label)
-[void]$form.ShowDialog()
-'@
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
-    try {
-        $script:SplashProcess = Start-Process -FilePath (Join-Path $PSHOME "powershell.exe") -ArgumentList "-NoProfile -STA -EncodedCommand $encoded" -WindowStyle Hidden -PassThru
-    } catch { Write-Log "preparation window: $($_.Exception.Message)" }
+    $window = Join-Path $Root "setup-window.ps1"
+    $status = Join-Path $Data "first-run.json"
+    if ($script:SplashProcess -and -not $script:SplashProcess.HasExited) { return }
+    if (-not (Test-Path -LiteralPath $window)) { throw "setup-window.ps1 missing" }
+    $argsText = "-NoProfile -STA -ExecutionPolicy Bypass -File `"$window`" -Status `"$status`" -Owner $PID"
+    $script:SplashProcess = Start-Process -FilePath (Join-Path $PSHOME "powershell.exe") -ArgumentList $argsText -NoNewWindow -PassThru
 }
 
 function Stop-Splash {
@@ -273,7 +193,7 @@ function Sync-AppDir([string]$From, [string]$To) {
     $code = 0
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & robocopy $From $To /MIR /XD temp .venv /XF cookies.txt /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
+    & robocopy $From $To /MIR /R:1 /W:1 /XD temp .venv /XF cookies.txt /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
     $code = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
     if ($code -ge 8) { Fail "没法复制程序文件。" }
@@ -290,29 +210,6 @@ function Register-Protocol {
     $script = Join-Path $Root "launcher.ps1"
     $command = "`"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$script`" `"%1`""
     Set-ItemProperty -Path $cmdKey -Name "(default)" -Value $command
-}
-
-function Fetch-Url([string]$Dest, [string[]]$Urls) {
-    $ProgressPreference = "SilentlyContinue"
-    foreach ($url in $Urls) {
-        if ([string]::IsNullOrWhiteSpace($url)) { continue }
-        Write-Log "fetch $url"
-        try {
-            Invoke-WebRequest -Uri $url -OutFile $Dest -UseBasicParsing -TimeoutSec 180
-            if (Test-Path $Dest) { return $true }
-        } catch {
-            if (Test-Path $Dest) { Remove-Item $Dest -Force }
-        }
-    }
-    return $false
-}
-
-function GitHub-Fetch([string]$Dest, [string]$Url) {
-    return Fetch-Url $Dest @(
-        $Url,
-        "https://ghfast.top/$Url",
-        "https://ghproxy.net/$Url"
-    )
 }
 
 $env:MT_HOST = "127.0.0.1"
@@ -351,88 +248,7 @@ function Ensure-Uv {
         return
     }
     if (Test-Path $dest) { return }
-    $zip = Join-Path $Data "uv.zip"
-    $ok = GitHub-Fetch $zip "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip"
-    if (-not $ok) { Fail "没法下载运行环境。请检查网络后再打开一次。" }
-    Expand-Archive -Path $zip -DestinationPath (Join-Path $Data "bin") -Force
-    Remove-Item $zip -Force -ErrorAction SilentlyContinue
-    if (-not (Test-Path $dest)) {
-        $found = Get-ChildItem (Join-Path $Data "bin") -Recurse -Filter uv.exe | Select-Object -First 1
-        if ($found) { Copy-Item $found.FullName $dest -Force }
-    }
-    if (-not (Test-Path $dest)) { Fail "运行环境下载后无法使用。" }
-}
-
-function Get-CurlExe {
-    $sys = Join-Path $env:SystemRoot "System32\curl.exe"
-    if (Test-Path $sys) { return $sys }
-    $cmd = Get-Command -Name "curl.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd) { return $cmd.Source }
-    return $null
-}
-
-function Test-GzipFile([string]$Path) {
-    if (-not (Test-Path $Path)) { return $false }
-    $item = Get-Item $Path
-    if ($item.Length -lt 10) { return $false }
-    $fs = [System.IO.File]::OpenRead($Path)
-    try {
-        $b0 = $fs.ReadByte()
-        $b1 = $fs.ReadByte()
-        return ($b0 -eq 0x1f -and $b1 -eq 0x8b)
-    } finally {
-        $fs.Close()
-    }
-}
-
-function Fetch-Curl([string]$Dest, [string]$GitHubUrl) {
-    $ProgressPreference = "SilentlyContinue"
-    $urls = @(
-        "https://ghfast.top/$GitHubUrl",
-        "https://ghproxy.net/$GitHubUrl",
-        $GitHubUrl
-    )
-    $curl = Get-CurlExe
-    if (-not $curl) { Write-Host "本机没有 curl.exe，改用系统下载。" }
-    for ($i = 0; $i -lt $urls.Count; $i++) {
-        $url = $urls[$i]
-        Write-Host "正在下载 $url"
-        Write-Log "fetch $url"
-        if (Test-Path $Dest) { Remove-Item $Dest -Force -ErrorAction SilentlyContinue }
-        $ok = $false
-        if ($curl) {
-            $code = Invoke-Logged $curl @(
-                "--fail", "--location", "--silent", "--show-error",
-                "--connect-timeout", "20", "--max-time", "180",
-                "--retry", "1",
-                "-o", $Dest, $url
-            )
-            if ($code -eq 0 -and (Test-GzipFile $Dest)) { $ok = $true }
-        } else {
-            try {
-                Invoke-WebRequest -Uri $url -OutFile $Dest -UseBasicParsing -TimeoutSec 180
-                if (Test-GzipFile $Dest) { $ok = $true }
-            } catch {
-                Write-Log "webrequest failed: $($_.Exception.Message)"
-            }
-        }
-        if ($ok) { return $true }
-        if (Test-Path $Dest) { Remove-Item $Dest -Force -ErrorAction SilentlyContinue }
-        if ($i -lt ($urls.Count - 1)) { Write-Host "这个地址没下完，换下一个…" }
-    }
-    return $false
-}
-
-function Expand-Gzip([string]$Src, [string]$Dest) {
-    Add-Type -AssemblyName System.IO.Compression | Out-Null
-    $fs = [System.IO.File]::OpenRead($Src)
-    try {
-        $gz = New-Object System.IO.Compression.GzipStream($fs, [System.IO.Compression.CompressionMode]::Decompress)
-        try {
-            $out = [System.IO.File]::Create($Dest)
-            try { $gz.CopyTo($out) } finally { $out.Close() }
-        } finally { $gz.Close() }
-    } finally { $fs.Close() }
+    Fail "缺少运行组件，请完整解压最新 Windows 安装包。"
 }
 
 function Ensure-Ffmpeg {
@@ -454,22 +270,7 @@ function Ensure-Ffmpeg {
         Write-Host "音频组件已复制完成。"
         return
     }
-    Write-Host ("安装包里缺少 " + ($missing -join "、"))
-    Write-Log ("bundled ffmpeg missing: " + ($missing -join ","))
-    $tag = "b6.1.1"
-    foreach ($name in @("ffmpeg", "ffprobe")) {
-        $dest = Join-Path $Data "bin\$name.exe"
-        if (Test-Path $dest) { continue }
-        $gz = Join-Path $Data "bin\$name.gz"
-        $url = "https://github.com/eugeneware/ffmpeg-static/releases/download/$tag/$name-win32-x64.gz"
-        if (-not (Fetch-Curl $gz $url)) {
-            Fail "没法下载音频组件。请检查网络后再打开一次。"
-        }
-        Expand-Gzip $gz $dest
-        Remove-Item $gz -Force -ErrorAction SilentlyContinue
-        if (-not (Test-Path $dest)) { Fail "音频组件下载后无法使用。" }
-    }
-    Write-Host "音频组件已下载完成。"
+    Fail "缺少音频工具，请完整解压最新 Windows 安装包。"
 }
 
 function Copy-BundledApp {
@@ -550,7 +351,7 @@ function Apply-StagedUpdate {
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & robocopy $tree $dest /MIR /XD temp .venv /XF cookies.txt /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
+    & robocopy $tree $dest /MIR /R:1 /W:1 /XD temp .venv /XF cookies.txt /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
     $code = $LASTEXITCODE
     $ErrorActionPreference = $prev
     if ($code -ge 8) {
@@ -564,7 +365,8 @@ function Apply-StagedUpdate {
 function Test-DepsReady {
     $py = Join-Path $Data "venv\Scripts\python.exe"
     if (-not (Test-Path $py)) { return $false }
-    $code = Invoke-Logged $py @("-c", "import fastapi, uvicorn, yt_dlp, webview")
+    if (Test-Path (Join-Path $Data "install-pending")) { return $false }
+    $code = Invoke-PythonProbe $py "import fastapi, uvicorn, yt_dlp, webview, requests, bs4, numpy, multipart, aiofiles"
     if ($code -ne 0) { return $false }
     $ff = Join-Path $Data "bin\ffmpeg.exe"
     $fp = Join-Path $Data "bin\ffprobe.exe"
@@ -576,9 +378,9 @@ function Test-DepsReady {
 }
 
 function Find-BundledPython {
-    $root = Join-Path $Root "python"
-    if (-not (Test-Path $root)) { return $null }
-    $found = Get-ChildItem $root -Recurse -Filter python.exe -ErrorAction SilentlyContinue |
+    $pythonRoot = Join-Path $Root "python"
+    if (-not (Test-Path $pythonRoot)) { return $null }
+    $found = Get-ChildItem $pythonRoot -Recurse -Filter python.exe -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -notmatch '\\Lib\\' -and $_.FullName -notmatch '\\Scripts\\' } |
         Select-Object -First 1
     if ($found) { return $found.FullName }
@@ -588,7 +390,7 @@ function Find-BundledPython {
 function Test-PythonWorks([string]$Python) {
     if (-not (Test-Path -LiteralPath $Python)) { return $false }
     # The Windows venv redirector can exist while its base Python is gone.
-    return (Invoke-Logged $Python @("-c", "import sys, encodings; print(sys.executable)")) -eq 0
+    return (Invoke-PythonProbe $Python "import sys, encodings; print(sys.executable)") -eq 0
 }
 
 function Install-BundledPython {
@@ -604,7 +406,7 @@ function Install-BundledPython {
     New-Item -ItemType Directory -Force -Path $destDir | Out-Null
     $code = Invoke-Logged "robocopy.exe" @($sourceDir, $destDir, "/E", "/R:1", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS", "/nc", "/ns", "/np")
     if ($code -ge 8 -or -not (Test-PythonWorks $dest)) {
-        throw "安装包中的 Python 无法复制或运行，具体错误见下方说明。"
+        throw "安装包中的 Python 无法复制或运行，请重试或发送诊断。"
     }
     return $dest
 }
@@ -614,7 +416,8 @@ function Ensure-Venv {
     $venv = Join-Path $Data "venv"
     $py = Join-Path $venv "Scripts\python.exe"
     $env:UV_PYTHON_INSTALL_DIR = Join-Path $Data "python"
-    if ((Test-Path -LiteralPath $venv) -and -not (Test-PythonWorks $py)) {
+    if ((Test-Path -LiteralPath $venv) -and ((-not (Test-PythonWorks $py)) -or
+        (Invoke-PythonProbe $py "import sys; assert sys.version_info[:2] == (3,12)") -ne 0)) {
         Write-Host "检测到旧运行环境已失效，正在自动修复…"
         # Keep the old environment for diagnosis. User data is outside this folder.
         $backup = Join-Path $Data ("venv-backup-" + (Get-Date -Format "yyyyMMddHHmmss") + "-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
@@ -631,52 +434,33 @@ function Ensure-Venv {
             if ($code -ne 0 -or -not (Test-PythonWorks $py)) {
                 $code = Invoke-Logged $bundledPy @("-m", "venv", $venv)
             }
-            if (-not (Test-PythonWorks $py)) { Fail "新建的运行环境无法启动，具体错误见下方说明。" }
+            if (-not (Test-PythonWorks $py)) { Fail "新建的运行环境无法启动，请重试或发送诊断。" }
         } else {
-            Write-Log "no bundled python, try uv install in persistent directory"
-            $ok = $false
-            foreach ($ver in @("3.12", "3.11")) {
-                $code = Invoke-Logged $uv @("python", "install", $ver)
-                if ($code -ne 0) { continue }
-                $code = Invoke-Logged $uv @("venv", $venv, "--python", $ver, "--managed-python")
-                if ($code -eq 0 -and (Test-PythonWorks $py)) {
-                    $ok = $true
-                    break
-                }
-            }
-            if (-not $ok) { Fail "没法创建可用的 Python 运行环境，具体错误见下方说明。" }
+            Fail "缺少 Python 运行环境，请完整解压最新 Windows 安装包。"
         }
     }
-    $code = Invoke-Logged $py @("-c", "import fastapi, uvicorn, yt_dlp, webview")
-    if ($code -eq 0) {
+    if (-not (Test-Path (Join-Path $Data "install-pending")) -and (Invoke-PythonProbe $py "import fastapi, uvicorn, yt_dlp, webview, requests, bs4, numpy, multipart, aiofiles") -eq 0) {
         Write-Log "venv ready; skip package install"
         return
     }
-    Write-Log "install python packages"
-    $req = Join-Path $Data "app\requirements.txt"
-    $indexes = @(
-        "https://mirrors.aliyun.com/pypi/simple/",
-        "https://mirrors.cloud.tencent.com/pypi/simple",
-        "https://pypi.mirrors.ustc.edu.cn/simple/",
-        "https://pypi.tuna.tsinghua.edu.cn/simple",
-        "https://pypi.org/simple"
-    )
-    $ok = $false
-    foreach ($idx in $indexes) {
-        $indexHost = ([Uri]$idx).Host
-        Write-Log "try index $idx"
-        if (Test-Path $uv) {
-            $code = Invoke-Logged $uv @("pip", "install", "--python", $py, "-r", $req, "--index-url", $idx)
-            if ($code -eq 0) { $ok = $true; break }
-            Write-Log "uv pip failed on $idx"
-        }
-        $code = Invoke-Logged $py @("-m", "pip", "install", "-r", $req, "-i", $idx, "--trusted-host", $indexHost, "--timeout", "60", "--retries", "2")
-        if ($code -eq 0) { $ok = $true; break }
-        Write-Log "pip failed on $idx"
+    Set-Content (Join-Path $Data "install-pending") "3.12"
+    $installer = Join-Path $Root "installer\bootstrap.py"
+    $manifest = Join-Path $Root "installer\windows.json"
+    $status = Join-Path $Data "first-run.json"
+    Set-Setup 3 "正在下载转录组件" "正在检查已下载的文件"
+    Write-Log "install pinned Windows packages"
+    $argsText = "-I `"$installer`" `"$manifest`" `"$status`""
+    $worker = Start-Process -FilePath $py -ArgumentList $argsText -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $LogDir "install.out.log") -RedirectStandardError (Join-Path $LogDir "install.err.log")
+    if (-not $worker.WaitForExit(1560000)) {
+        [void](Invoke-Logged "taskkill.exe" @("/PID", [string]$worker.Id, "/T", "/F"))
+        Fail "安装超时，请检查网络和磁盘空间后重试。"
     }
-    if (-not $ok) { Fail "依赖安装失败，具体错误见下方说明。" }
-    $code = Invoke-Logged $py @("-c", "import fastapi, uvicorn, yt_dlp, webview")
-    if ($code -ne 0) { Fail "依赖安装后仍无法加载，具体错误见下方说明。" }
+    $worker.WaitForExit()
+    if ($worker.ExitCode -ne 0) { Fail "转录组件安装失败，请在安装窗口查看详情。" "installer=$($worker.ExitCode)" }
+    Set-Setup 4 "正在检查转录组件" "正在验证运行环境"
+    $code = Invoke-PythonProbe $py "import fastapi, uvicorn, yt_dlp, webview, requests, bs4, numpy, multipart, aiofiles"
+    if ($code -ne 0) { Fail "无法加载已安装的转录组件，请重试或发送诊断。" "import=$code" }
+    Remove-Item (Join-Path $Data "install-pending") -Force
 }
 
 function Start-Server {
@@ -704,47 +488,57 @@ function Wait-Ready {
         }
         Start-Sleep -Milliseconds 500
     }
-    throw "本机服务在 90 秒内没有就绪。具体错误见下方说明；如果旧的启动窗口仍开着，请先关闭旧窗口再重试。"
+    throw "本机服务在 90 秒内没有就绪。如果旧的启动窗口仍开着，请先关闭旧窗口再重试。"
 }
 
 try {
+    $guard = New-Object Threading.Mutex($false, "Local\MaoTingSetup")
+    try { $acquired = $guard.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
+    if (-not $acquired) { Write-Host "猫听正在启动，请查看已打开的安装窗口。"; exit 0 }
+    Set-Setup 1 "正在检查本机环境" "正在检查程序文件和已安装的组件"
+    Open-PreparationWindow
     Use-LocalApp
     Apply-StagedUpdate
     if (Test-DepsReady) {
         # FAST_PATH_START: installed copy, no GitHub, then the usable window.
         Write-Log "start from installed copy"
-        Write-Host "正在打开窗口…"
+        Set-Setup 5 "正在启动本机服务" "正在连接本机转录服务"
         Start-Server
+        Wait-Ready
+        Set-Setup 6 "正在打开转录界面" "本机服务已就绪"
+        Stop-Splash
         Open-DesktopWindow
         # FAST_PATH_END
     } else {
         # SLOW_PATH_START: preparation UI does not occupy the application port.
         Write-Log "first-run setup"
         Open-PreparationWindow
-        Write-Host "正在准备运行环境…"
+        Set-Setup 2 "正在准备运行环境" "正在安装 Python 和音频工具"
         Ensure-Uv
-        Write-Host "正在安装依赖…"
-        Ensure-Venv
-        Write-Host "正在准备音频组件…"
         Ensure-Ffmpeg
-        # Close the preparation form before creating the main window; killing it
-        # afterwards can reactivate the console and hide the new window behind it.
-        Stop-Splash
-        Write-Host "正在打开窗口…"
+        Ensure-Venv
+        Set-Setup 5 "正在启动本机服务" "正在连接本机转录服务"
         Start-Server
+        Wait-Ready
+        Set-Setup 6 "正在打开转录界面" "本机服务已就绪"
+        Stop-Splash
         Open-DesktopWindow
         # SLOW_PATH_END
     }
-    Wait-Ready
     Write-Log "server ready"
     Write-Host "本机服务已就绪。"
-    Stop-Splash
+    $guard.ReleaseMutex()
     Wait-DesktopWindow
 } catch {
     if ($script:DidFail) { exit 1 }
     $detail = $_ | Out-String
     try { Write-Log "catch $detail" } catch {}
-    try { Stop-Splash; Stop-DesktopWindow } catch {}
-    Fail $detail
+    $kind = $_.Exception.GetType().Name
+    $line = $_.InvocationInfo.ScriptLineNumber
+    try { Stop-DesktopWindow } catch {}
+    $reason = if ($detail -match '本机服务已退出') { "本机服务在启动时退出，请重试或发送诊断。" }
+              elseif ($detail -match '90 秒内') { "本机服务启动超时，请重试或发送诊断。" }
+              else { "启动失败，请检查安装包和磁盘空间，或发送诊断。" }
+    Fail $reason "$kind line=$line"
 }
 exit 0

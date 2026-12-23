@@ -86,11 +86,43 @@ foreach ($mode in @('ready', 'preparing', 'hang', 'partial')) {
     } finally { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
 }
 
+$Root = $PSScriptRoot
+Set-Setup 3 "正在下载转录组件" "已校验 12 / 54 个"
 Open-PreparationWindow
 try {
     Start-Sleep -Seconds 3
     $script:SplashProcess.Refresh()
     Assert (-not $script:SplashProcess.HasExited) 'native preparation window is alive'
+    $hwnd = $script:SplashProcess.MainWindowHandle
+    Assert ($hwnd -ne [IntPtr]::Zero -and [WindowProbe]::IsWindowVisible($hwnd)) 'setup window is visible'
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+    $ui = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    function Get-SetupControl($name) {
+        $condition = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty, $name)
+        return $ui.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
+    }
+    function Save-SetupShot($name) {
+        $rect = $ui.Current.BoundingRectangle
+        $image = New-Object Drawing.Bitmap([int]$rect.Width,[int]$rect.Height)
+        $graphics = [Drawing.Graphics]::FromImage($image)
+        $graphics.CopyFromScreen([int]$rect.Left,[int]$rect.Top,0,0,$image.Size)
+        $image.Save((Join-Path $evidence "$name.png"))
+        $graphics.Dispose()
+        $image.Dispose()
+    }
+    Assert ($null -ne (Get-SetupControl "保存诊断")) 'save action available during setup'
+    Save-SetupShot 'setup'
+    $copy = Get-SetupControl "复制诊断"
+    $copy.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Start-Sleep -Milliseconds 500
+    $report = Get-Clipboard -Raw
+    Assert ($report.Contains("12 / 54") -and -not $report.Contains($Data)) 'live diagnostics copied without paths'
+    Set-Setup 3 "正在下载转录组件" "已校验 12 / 54 个" "下载失败，请检查网络后重试。" "curl=28"
+    Start-Sleep -Seconds 1
+    Assert ($null -ne (Get-SetupControl "重试")) 'retry action available on failure'
+    Assert ((Get-Content (Join-Path $LogDir "media-transcriber-diag.txt") -Raw -Encoding UTF8) -match "curl=28") 'failure code recorded'
+    Save-SetupShot 'setup-error'
     $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, [int]$Port)
     $listener.Start()
     $listener.Stop()
@@ -102,6 +134,13 @@ $unpack = Join-Path $testRoot 'download'
 Expand-Archive (Join-Path $repo 'ci-package\MediaTranscriber-windows.zip') $unpack
 $Root = Join-Path $unpack 'media-transcriber'
 Copy-Item (Join-Path $PSScriptRoot 'launcher.ps1') $Root -Force
+Copy-Item (Join-Path $PSScriptRoot 'setup-window.ps1') $Root -Force
+$inst = Join-Path $Root 'installer'
+New-Item -ItemType Directory -Force $inst | Out-Null
+foreach ($file in @('windows.json', 'bootstrap.py')) {
+    Copy-Item (Join-Path $repo "packaging\installer\$file") $inst -Force
+}
+Copy-Item (Join-Path $repo 'README.md') (Join-Path $Root 'app') -Force
 Copy-Item (Join-Path $repo 'desktop_window.py') (Join-Path $Root 'app') -Force
 Use-LocalApp
 Set-Content (Join-Path $Data 'app\desktop_window.py') 'raise RuntimeError("stale same-version file")'
@@ -171,7 +210,11 @@ try {
     $ready = $false
     while ($timer.Elapsed.TotalSeconds -lt 300) {
         if ((Test-Path $env:MT_WINDOW_READY_FILE) -and (Test-HelperReady)) { $ready = $true; break }
-        if ($launcher.HasExited) { break }
+        if ($launcher.HasExited) {
+            Get-Content (Join-Path $Data "first-run.json") -Raw -Encoding UTF8
+            Get-Content (Join-Path $LogDir "install.err.log") -Tail 12 -ErrorAction SilentlyContinue
+            break
+        }
         Start-Sleep -Seconds 1
     }
     Assert $ready 'complete start.bat slow path opens native window and backend'

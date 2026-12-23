@@ -51,7 +51,10 @@ function Wait-TestWindow($process, [string]$name) {
     $ready = $false
     while ($timer.Elapsed.TotalSeconds -lt 300) {
         if ((Test-Path $marker) -and (Test-HelperReady)) { $ready = $true; break }
-        if ($process.HasExited) { break }
+        if ($process.HasExited) {
+            Get-Content (Join-Path $Data 'first-run.json') -Raw -Encoding UTF8
+            break
+        }
         Start-Sleep -Milliseconds 500
     }
     Assert $ready "$name starts backend and native window"
@@ -79,7 +82,7 @@ Copy-Item (Join-Path $previous 'download\media-transcriber') -Destination $bundl
 $Root = Join-Path $bundleParent 'media-transcriber'
 $bundledPythonRoot = Join-Path $Root 'python'
 New-Item -ItemType Directory -Force $bundledPythonRoot | Out-Null
-Copy-Item $runtime.FullName -Destination $bundledPythonRoot -Recurse
+if (-not (Find-BundledPython)) { Copy-Item $runtime.FullName -Destination $bundledPythonRoot -Recurse }
 
 # This is the exact package under test and the deliverable, including base Python.
 $archive = Join-Path $releaseDir 'MediaTranscriber-windows.zip'
@@ -113,7 +116,7 @@ Copy-Item $runtime.FullName -Destination $legacy -Recurse
 $legacyPy = Join-Path (Join-Path $legacy $runtime.Name) 'python.exe'
 $code = Invoke-Logged $uv @('venv', $venv, '--python', $legacyPy)
 Assert ($code -eq 0 -and (Test-PythonWorks $py)) 'legacy venv runs before moving its base Python'
-$code = Invoke-Logged $uv @('pip', 'install', '--python', $py, '-r', (Join-Path $Data 'app\requirements.txt'), '--index-url', 'https://mirrors.aliyun.com/pypi/simple/')
+$code = Invoke-Logged $uv @('pip', 'install', '--python', $py, '-r', (Join-Path $Data 'app\requirements.txt'), '--index-url', 'https://pypi.org/simple')
 Assert ($code -eq 0) 'legacy environment has installed dependencies'
 Move-Item -LiteralPath $legacy -Destination ($legacy + '-moved')
 Assert (Test-Path $py) 'broken venv still contains python.exe, as in the user report'
