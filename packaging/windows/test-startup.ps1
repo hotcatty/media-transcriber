@@ -11,6 +11,7 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class WindowProbe {
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr handle);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr handle, out Rect rect);
@@ -114,7 +115,10 @@ try {
     Assert ($null -ne (Get-SetupControl "保存诊断")) 'save action available during setup'
     Save-SetupShot 'setup'
     $copy = Get-SetupControl "复制诊断"
-    $copy.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    # WinForms on .NET Framework does not always provide an InvokePattern.
+    $button = [IntPtr]$copy.Current.NativeWindowHandle
+    Assert ($button -ne [IntPtr]::Zero) 'live diagnostics button is visible'
+    [void][WindowProbe]::SendMessage($button, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 500
     $report = Get-Clipboard -Raw
     Assert ($report.Contains("12 / 54") -and -not $report.Contains($Data)) 'live diagnostics copied without paths'
