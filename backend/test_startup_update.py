@@ -495,7 +495,7 @@ class ModeTests(unittest.TestCase):
 
 
 class LaunchOrderTests(unittest.TestCase):
-    def test_mac_first_run_uses_bundled_components_and_only_pings_loopback(self):
+    def test_mac_first_run_uses_local_probe_and_verified_installer(self):
         text = LAUNCHER.read_text(encoding="utf-8")
         for old in ("start_bootstrap", "ThreadingHTTPServer", "pip install", "github_fetch",
                     "https://github.com/", "refresh_app", "zipball", "codeload.github.com"):
@@ -515,6 +515,9 @@ class LaunchOrderTests(unittest.TestCase):
         build = (ROOT / "packaging/build-macos-zip.sh").read_text(encoding="utf-8")
         self.assertIn('cp "$SRC/Contents/MacOS/launcher" "$LAUNCHER_PAYLOAD/launcher"', build)
         self.assertIn('runtime-$arch.tar.gz', build)
+        self.assertIn('bootstrap.py,arm64.json,x86_64.json', build)
+        self.assertIn('run_bounded 1560 "$STAGING/bin/python3.12" -I', text)
+        self.assertLess(text.index('run_bounded 1560'), text.index('runtime_works "$STAGING"'))
 
     @unittest.skipIf(sys.platform == "win32", "macOS Bash launcher; Windows version comparison is tested in PowerShell")
     def test_version_compare(self):
