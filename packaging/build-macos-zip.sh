@@ -118,6 +118,68 @@ if [[ -z "$(find "$PY_DIR" -name python3.12 -type f 2>/dev/null | head -1)" ]]; 
   rm -rf "$PY_DIR"
 fi
 
+# Bundle ffmpeg/ffprobe so first run does not depend on a GitHub download.
+FF_CACHE="$DIST/ffmpeg-cache"
+mkdir -p "$FF_CACHE"
+TAG="b6.1.1"
+
+fetch_ffmpeg_gz() {
+  local name="$1"
+  local dest="$FF_CACHE/$name"
+  local url="https://github.com/eugeneware/ffmpeg-static/releases/download/${TAG}/${name}"
+  if [[ -s "$dest" ]] && gzip -t "$dest" 2>/dev/null; then
+    echo "reuse cached $name"
+    return 0
+  fi
+  echo "download $name"
+  local tmp="$dest.part"
+  rm -f "$tmp"
+  curl -fL --retry 2 --retry-delay 2 --connect-timeout 12 --max-time 300 -o "$tmp" "$url" \
+    || curl -fL --retry 2 --retry-delay 2 --connect-timeout 12 --max-time 300 -o "$tmp" "https://ghproxy.net/${url}" \
+    || curl -fL --retry 2 --retry-delay 2 --connect-timeout 12 --max-time 300 -o "$tmp" "https://ghfast.top/${url}" \
+    || true
+  if [[ -s "$tmp" ]] && gzip -t "$tmp" 2>/dev/null; then
+    mv "$tmp" "$dest"
+    return 0
+  fi
+  rm -f "$tmp"
+  if [[ -s "$dest" ]] && gzip -t "$dest" 2>/dev/null; then
+    echo "reuse cached $name after download failed"
+    return 0
+  fi
+  echo "warning: could not download $name; runtime will fetch it" >&2
+  return 1
+}
+
+unpack_ffmpeg() {
+  local gz="$1"
+  local dest="$2"
+  [[ -s "$gz" ]] || return 1
+  gzip -dc "$gz" >"$dest"
+  chmod +x "$dest"
+}
+
+fetch_ffmpeg_gz ffmpeg-darwin-arm64.gz || true
+fetch_ffmpeg_gz ffprobe-darwin-arm64.gz || true
+fetch_ffmpeg_gz ffmpeg-darwin-x64.gz || true
+fetch_ffmpeg_gz ffprobe-darwin-x64.gz || true
+unpack_ffmpeg "$FF_CACHE/ffmpeg-darwin-arm64.gz" "$BIN/ffmpeg-arm64" || true
+unpack_ffmpeg "$FF_CACHE/ffprobe-darwin-arm64.gz" "$BIN/ffprobe-arm64" || true
+unpack_ffmpeg "$FF_CACHE/ffmpeg-darwin-x64.gz" "$BIN/ffmpeg-x86_64" || true
+unpack_ffmpeg "$FF_CACHE/ffprobe-darwin-x64.gz" "$BIN/ffprobe-x86_64" || true
+if [[ "$ARCH" == "x86_64" ]]; then
+  [[ -x "$BIN/ffmpeg-x86_64" ]] && cp "$BIN/ffmpeg-x86_64" "$BIN/ffmpeg"
+  [[ -x "$BIN/ffprobe-x86_64" ]] && cp "$BIN/ffprobe-x86_64" "$BIN/ffprobe"
+else
+  [[ -x "$BIN/ffmpeg-arm64" ]] && cp "$BIN/ffmpeg-arm64" "$BIN/ffmpeg"
+  [[ -x "$BIN/ffprobe-arm64" ]] && cp "$BIN/ffprobe-arm64" "$BIN/ffprobe"
+fi
+if [[ -x "$BIN/ffmpeg" && -x "$BIN/ffprobe" ]]; then
+  echo "bundled ffmpeg/ffprobe"
+else
+  echo "warning: Mac zip is missing ffmpeg; first run may download it" >&2
+fi
+
 (
   cd "$STAGE"
   rm -f "$ZIP"

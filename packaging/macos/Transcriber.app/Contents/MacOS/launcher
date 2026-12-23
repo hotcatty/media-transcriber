@@ -68,7 +68,13 @@ PORT="${MT_PORT:-8766}"
 LOCAL="http://127.0.0.1:${PORT}"
 ARCH="$(uname -m)"
 LOCK="$DATA/launcher.lock"
-LAUNCHER_VER="20261209b"
+LAUNCHER_VER="20261223a"
+STATUS_FILE="$DATA/first-run.json"
+PIP_TIMEOUT_SEC=720
+INSTALL_TIMEOUT_SEC=1200
+DOWNLOAD_TIMEOUT_SEC=300
+CURRENT_SETUP_TITLE="正在准备本机组件"
+CURRENT_SETUP_MESSAGE="第一次需要自动下载运行环境，大约几分钟。窗口会一直开着，还在继续。"
 
 mkdir -p "$DATA/bin" "$DATA/app" "$DATA/python" "$LOG_DIR"
 # Keep stdout free so $(...) helpers can return a path. All logs go to the file.
@@ -138,6 +144,8 @@ say_ready() {
 
 export MT_HOST="127.0.0.1"
 export MT_PORT="$PORT"
+export MT_FIRST_RUN_STATUS="$STATUS_FILE"
+export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-30}"
 # 有新版本时在窗口里确认后再下载，不在后台自动下载。
 unset MT_AUTO_UPDATE
 export MT_UPDATE_PROMPT=1
@@ -159,6 +167,72 @@ export PATH="$DATA/bin:$RESOURCES/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 WAITING="$RESOURCES/waiting.html"
 BOOT_PID=""
+
+json_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+set_setup_status() {
+  local title="$1"
+  local message="$2"
+  local error="${3:-}"
+  CURRENT_SETUP_TITLE="$title"
+  CURRENT_SETUP_MESSAGE="$message"
+  mkdir -p "$DATA"
+  printf '{"title":"%s","message":"%s","error":"%s"}\n' \
+    "$(json_escape "$title")" \
+    "$(json_escape "$message")" \
+    "$(json_escape "$error")" \
+    >"$STATUS_FILE"
+}
+
+first_run_ui_alive() {
+  local p
+  if desktop_window_running; then
+    return 0
+  fi
+  [[ -f "$DATA/splash.pid" ]] || return 1
+  p="$(cat "$DATA/splash.pid" 2>/dev/null || true)"
+  [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null
+}
+
+kill_tree() {
+  local pid="$1"
+  local kids kid
+  [[ -n "$pid" ]] || return 0
+  kids="$(pgrep -P "$pid" 2>/dev/null || true)"
+  for kid in $kids; do
+    kill_tree "$kid"
+  done
+  kill "$pid" 2>/dev/null || true
+}
+
+run_with_timeout() {
+  # Run a command with an overall timeout. Heartbeat keeps the waiting page moving.
+  local seconds="$1"
+  local title="$2"
+  local message="$3"
+  shift 3
+  local pid start now elapsed
+  set_setup_status "$title" "$message"
+  "$@" >>"$LOG" 2>&1 &
+  pid="$!"
+  start="$(date +%s)"
+  while kill -0 "$pid" 2>/dev/null; do
+    now="$(date +%s)"
+    elapsed=$((now - start))
+    if [[ "$elapsed" -ge "$seconds" ]]; then
+      log "timeout after ${seconds}s: $*"
+      kill_tree "$pid"
+      wait "$pid" 2>/dev/null || true
+      return 124
+    fi
+    set_setup_status "$title" "${message}已经进行了 ${elapsed} 秒，还在继续。"
+    sleep 2
+  done
+  wait "$pid"
+  return $?
+}
 
 stop_bootstrap() {
   if [[ -n "${BOOT_PID}" ]] && kill -0 "$BOOT_PID" 2>/dev/null; then
@@ -184,7 +258,8 @@ start_bootstrap() {
   [[ -n "$py" ]] || return 0
   "$py" -c 'import http.server' >/dev/null 2>&1 || return 0
   (
-    PORT="$PORT" WAITING="$WAITING" "$py" - <<'PY'
+    PORT="$PORT" WAITING="$WAITING" STATUS="$STATUS_FILE" "$py" - <<'PY'
+import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -192,7 +267,27 @@ from pathlib import Path
 PORT = int(os.environ["PORT"])
 waiting_path = Path(os.environ.get("WAITING", ""))
 WAITING = waiting_path.read_bytes() if waiting_path.is_file() else b""
-PING = b'{"ok":true,"app":"media-transcriber","preparing":true}'
+STATUS = Path(os.environ.get("STATUS", ""))
+
+def ping_body():
+    data = {
+        "ok": True,
+        "app": "media-transcriber",
+        "preparing": True,
+        "title": "正在准备本机组件",
+        "message": "第一次需要自动下载运行环境，大约几分钟。窗口会一直开着，好了会自动进入。",
+        "error": "",
+    }
+    if STATUS.is_file():
+        try:
+            extra = json.loads(STATUS.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeError):
+            extra = None
+        if isinstance(extra, dict):
+            for key in ("title", "message", "error"):
+                if extra.get(key):
+                    data[key] = extra.get(key)
+    return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -216,7 +311,7 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path == "/api/ping":
-            body = PING
+            body = ping_body()
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self._cors()
@@ -445,7 +540,7 @@ EOF
 
 fail() {
   log "ERROR: $*"
-  stop_bootstrap
+  set_setup_status "没能准备好" "$* 请退出后重新打开。" "$* 请退出后重新打开。"
   local diag_file="$LOG_DIR/media-transcriber-diag.txt"
   local diag_html="$LOG_DIR/media-transcriber-diag.html"
   local diag_dl="$HOME/Downloads/猫听转文字-说明.txt"
@@ -453,6 +548,17 @@ fail() {
   mkdir -p "$HOME/Downloads"
   cp "$diag_file" "$diag_dl" 2>/dev/null || true
   write_diag_html "$diag_file" "$diag_html"
+  if first_run_ui_alive; then
+    if ! helper_ready && ! server_pid_alive; then
+      start_bootstrap
+    fi
+    while first_run_ui_alive; do
+      sleep 1
+    done
+    stop_bootstrap
+    exit 1
+  fi
+  stop_bootstrap
   /usr/bin/open -R "$diag_dl" >/dev/null 2>&1 || true
   /usr/bin/open -a Safari "$diag_html" >/dev/null 2>&1 \
     || /usr/bin/open "$diag_html" >/dev/null 2>&1 \
@@ -465,12 +571,23 @@ have_cmd() { command -v "$1" >/dev/null 2>&1; }
 curl_fetch() {
   local dest="$1"
   shift
-  local url
+  local url curl_pid start now elapsed base_title base_message
   rm -f "$dest"
   for url in "$@"; do
     [[ -n "$url" ]] || continue
     log "fetch $url"
-    if curl -fL --retry 2 --retry-delay 2 --connect-timeout 20 --max-time 180 -o "$dest" "$url"; then
+    base_title="$CURRENT_SETUP_TITLE"
+    base_message="$CURRENT_SETUP_MESSAGE"
+    curl -fL --retry 2 --retry-delay 2 --connect-timeout 20 --max-time "$DOWNLOAD_TIMEOUT_SEC" --speed-limit 1024 --speed-time 45 -o "$dest" "$url" &
+    curl_pid="$!"
+    start="$(date +%s)"
+    while kill -0 "$curl_pid" 2>/dev/null; do
+      now="$(date +%s)"
+      elapsed=$((now - start))
+      set_setup_status "$base_title" "${base_message}已经进行了 ${elapsed} 秒，还在继续。"
+      sleep 2
+    done
+    if wait "$curl_pid"; then
       return 0
     fi
     rm -f "$dest"
@@ -562,6 +679,7 @@ prepare_runtime_python() {
   local name="cpython-${ver}+${tag}-${plat}-install_only.tar.gz"
   local tmp="$DATA/$name"
   log "download python $name"
+  set_setup_status "正在准备运行环境" "正在下载运行环境，还在继续。"
   if github_fetch "$tmp" "https://github.com/astral-sh/python-build-standalone/releases/download/${tag}/${name}"; then
     rm -rf "$DATA/runtime-unpack" "$dest"
     mkdir -p "$DATA/runtime-unpack"
@@ -609,6 +727,7 @@ ensure_uv() {
   [[ "$ARCH" == "x86_64" ]] && asset="uv-x86_64-apple-darwin.tar.gz"
   local tmp="$DATA/uv.tgz"
   log "download uv $asset"
+  set_setup_status "正在准备运行环境" "正在下载运行环境，还在继续。"
   if ! github_fetch "$tmp" "https://github.com/astral-sh/uv/releases/latest/download/${asset}"; then
     log "uv download failed; pip fallback later"
     return 1
@@ -630,19 +749,41 @@ ensure_uv() {
   return 1
 }
 
+copy_bundled_ffmpeg() {
+  local name cand
+  local copied=0
+  for name in ffmpeg ffprobe; do
+    if [[ "$ARCH" == "x86_64" ]]; then
+      for cand in "$RESOURCES/bin/${name}-x86_64" "$RESOURCES/bin/${name}-x64" "$RESOURCES/bin/$name"; do
+        [[ -x "$cand" ]] || continue
+        copy_exec "$cand" "$DATA/bin/$name"
+        copied=1
+        break
+      done
+    else
+      for cand in "$RESOURCES/bin/${name}-arm64" "$RESOURCES/bin/${name}-aarch64" "$RESOURCES/bin/$name"; do
+        [[ -x "$cand" ]] || continue
+        copy_exec "$cand" "$DATA/bin/$name"
+        copied=1
+        break
+      done
+    fi
+  done
+  [[ "$copied" == 1 ]] || return 1
+  runs_here "$DATA/bin/ffmpeg" && runs_here "$DATA/bin/ffprobe"
+}
+
 ensure_ffmpeg() {
   if runs_here "$DATA/bin/ffmpeg" && runs_here "$DATA/bin/ffprobe"; then
     return 0
   fi
   rm -f "$DATA/bin/ffmpeg" "$DATA/bin/ffprobe"
-  if [[ -x "$RESOURCES/bin/ffmpeg" && -x "$RESOURCES/bin/ffprobe" ]]; then
-    copy_exec "$RESOURCES/bin/ffmpeg" "$DATA/bin/ffmpeg"
-    copy_exec "$RESOURCES/bin/ffprobe" "$DATA/bin/ffprobe"
-    if runs_here "$DATA/bin/ffmpeg" && runs_here "$DATA/bin/ffprobe"; then
-      return 0
-    fi
-    rm -f "$DATA/bin/ffmpeg" "$DATA/bin/ffprobe"
+  set_setup_status "正在准备音频组件" "正在准备音频组件，还在继续。"
+  if copy_bundled_ffmpeg; then
+    log "copied bundled ffmpeg"
+    return 0
   fi
+  rm -f "$DATA/bin/ffmpeg" "$DATA/bin/ffprobe"
   if have_cmd ffmpeg && have_cmd ffprobe; then
     local ff
     ff="$(command -v ffmpeg)"
@@ -656,6 +797,7 @@ ensure_ffmpeg() {
   local fpname="ffprobe-darwin-arm64.gz"
   [[ "$ARCH" == "x86_64" ]] && ffname="ffmpeg-darwin-x64.gz" && fpname="ffprobe-darwin-x64.gz"
   log "download ffmpeg"
+  set_setup_status "正在下载音频组件" "正在下载音频组件，还在继续。"
   github_fetch "$DATA/bin/ffmpeg.gz" \
     "https://github.com/eugeneware/ffmpeg-static/releases/download/${tag}/${ffname}" \
     || fail "没法下载音频组件。请检查网络后再打开一次。"
@@ -851,10 +993,12 @@ ensure_venv() {
     return 0
   fi
   log "install python packages"
+  set_setup_status "正在安装依赖" "正在安装依赖，还在继续。"
   local req="$DATA/app/requirements.txt"
   local vpy="$DATA/venv/bin/python"
   if ! "$vpy" -m pip --version >>"$LOG" 2>&1; then
-    "$vpy" -m ensurepip --upgrade >>"$LOG" 2>&1 || true
+    run_with_timeout 120 "正在安装依赖" "正在安装依赖，还在继续。" \
+      "$vpy" -m ensurepip --upgrade || true
   fi
   if install_from_req "$req"; then
     return 0
@@ -881,17 +1025,38 @@ install_from_req() {
     "https://pypi.tuna.tsinghua.edu.cn/simple"
     "https://pypi.org/simple"
   )
-  local idx host
+  local idx host deadline remain slice
+  deadline=$(( $(date +%s) + INSTALL_TIMEOUT_SEC ))
   for idx in "${indexes[@]}"; do
+    remain=$(( deadline - $(date +%s) ))
+    if [[ "$remain" -lt 30 ]]; then
+      log "package install deadline reached"
+      return 1
+    fi
+    slice="$PIP_TIMEOUT_SEC"
+    if [[ "$remain" -lt "$slice" ]]; then
+      slice="$remain"
+    fi
     host="$(printf '%s' "$idx" | sed -E 's#^https?://##' | cut -d/ -f1)"
     log "try index $idx req=$(basename "$req")"
     if runs_here "$uv"; then
-      if "$uv" pip install --python "$vpy" -r "$req" --index-url "$idx" >>"$LOG" 2>&1; then
+      if run_with_timeout "$slice" "正在安装依赖" "正在安装依赖，还在继续。" \
+        "$uv" pip install --python "$vpy" -r "$req" --index-url "$idx"; then
         return 0
       fi
       log "uv pip failed on $idx"
     fi
-    if "$vpy" -m pip install -r "$req" -i "$idx" --trusted-host "$host" --timeout 60 --retries 2 >>"$LOG" 2>&1; then
+    remain=$(( deadline - $(date +%s) ))
+    if [[ "$remain" -lt 30 ]]; then
+      log "package install deadline reached"
+      return 1
+    fi
+    slice="$PIP_TIMEOUT_SEC"
+    if [[ "$remain" -lt "$slice" ]]; then
+      slice="$remain"
+    fi
+    if run_with_timeout "$slice" "正在安装依赖" "正在安装依赖，还在继续。" \
+      "$vpy" -m pip install -r "$req" -i "$idx" --trusted-host "$host" --timeout 60 --retries 2; then
       return 0
     fi
     log "pip failed on $idx"
@@ -959,10 +1124,15 @@ if deps_ready; then
 else
   # SLOW_PATH_START: show a window before any first-run download.
   log "first-run setup; show window before downloads"
+  set_setup_status "正在准备本机组件" "第一次需要自动下载运行环境，大约几分钟。窗口会一直开着，还在继续。"
   open_desktop_window
+  set_setup_status "正在准备运行环境" "正在准备运行环境，还在继续。"
   ensure_uv
+  set_setup_status "正在安装依赖" "正在安装依赖，还在继续。"
   ensure_venv
+  set_setup_status "正在准备音频组件" "正在准备音频组件，还在继续。"
   ensure_ffmpeg
+  set_setup_status "正在打开" "本机组件已就绪，正在进入。"
   start_server
   wait_ready
   # SLOW_PATH_END

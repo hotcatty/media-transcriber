@@ -521,11 +521,28 @@ class LaunchOrderTests(unittest.TestCase):
         )
         self.assertNotIn("github_fetch", fast)
         self.assertNotIn("curl", fast)
+        self.assertIn("正在安装依赖", slow)
+        self.assertIn("正在准备音频组件", slow)
+        self.assertIn("PIP_TIMEOUT_SEC=720", text)
+        self.assertIn("INSTALL_TIMEOUT_SEC=1200", text)
+        self.assertIn("DOWNLOAD_TIMEOUT_SEC=300", text)
+        self.assertIn("run_with_timeout", text)
+        self.assertIn("请退出后重新打开", text)
+        self.assertIn("copy_bundled_ffmpeg", text)
+        waiting = (ROOT / "packaging/macos/Transcriber.app/Contents/Resources/waiting.html").read_text(encoding="utf-8")
+        self.assertIn("j.error", waiting)
+        self.assertIn("j.message", waiting)
+        splash = (ROOT / "desktop_splash.py").read_text(encoding="utf-8")
+        self.assertIn("first-run.json", splash)
+        self.assertIn("还在继续", text)
         build = (ROOT / "packaging/build-macos-zip.sh").read_text(encoding="utf-8")
         self.assertIn(
             'cp "$SRC/Contents/MacOS/launcher" "$LAUNCHER_PAYLOAD/launcher"',
             build,
         )
+        self.assertIn("ffmpeg-darwin-arm64.gz", build)
+        self.assertIn("ffmpeg-cache", build)
+        self.assertIn("reuse cached", build)
 
     @unittest.skipIf(sys.platform == "win32", "macOS Bash launcher; Windows version comparison is tested in PowerShell")
     def test_version_compare(self):

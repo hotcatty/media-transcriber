@@ -31,17 +31,26 @@
     <p id="lead">第一次需要自动下载运行环境，大约几分钟。窗口会一直开着，好了会自动进入。</p>
   </div>
   <script>
+    const title = document.getElementById("title");
+    const lead = document.getElementById("lead");
     async function hop() {
       try {
         const r = await fetch("/api/ping", { cache: "no-store" });
         const j = await r.json();
+        if (j && j.error) {
+          title.textContent = j.title || "没能准备好";
+          lead.textContent = j.error;
+          return;
+        }
+        if (j && j.title) title.textContent = j.title;
+        if (j && j.message) lead.textContent = j.message;
         if (j && j.ok && j.preparing !== true) {
           location.replace("/?desktop=1");
         }
       } catch (e) {}
     }
     hop();
-    setInterval(hop, 2000);
+    setInterval(hop, 1000);
   </script>
 </body>
 </html>
