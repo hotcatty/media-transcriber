@@ -619,6 +619,22 @@ class VideoProcessor:
             return note
         return {}
 
+    def _xiaohongshu_is_login_page(self, html: str, final_url: str) -> bool:
+        """True only when the page itself is a login wall.
+
+        A missing note, a 404, or error 300031 (当前笔记暂时无法浏览) is a
+        parse miss, not a request for cookies.
+        """
+        final = (final_url or "").lower()
+        body = html or ""
+        if "300031" in final or "300031" in body:
+            return False
+        if "当前笔记暂时无法浏览" in body or "你访问的页面不见了" in body:
+            return False
+        if "/login" in final:
+            return True
+        return False
+
     def _xiaohongshu_fetch_note(self, url: str) -> dict:
         prepared = self.prepare_url(url)
         note_id = self._xiaohongshu_note_id(prepared)
@@ -633,14 +649,18 @@ class VideoProcessor:
                 html = resp.read().decode("utf-8", "replace")
         except Exception as e:
             logger.info("小红书笔记页读取失败: %s", _clean(str(e))[:200])
-            raise Exception(LOGIN_PARSE_HINT)
+            failed_url = getattr(e, "url", "") or ""
+            if self._xiaohongshu_is_login_page("", failed_url):
+                raise Exception(LOGIN_PARSE_HINT)
+            raise Exception(TEMPORARY_PARSE_HINT)
         state = self._xiaohongshu_initial_state(html)
         note = self._xiaohongshu_note_from_state(state, note_id)
         if note:
             return note
-        if "/login" in (final or "").lower():
+        if self._xiaohongshu_is_login_page(html, final):
             raise Exception(LOGIN_PARSE_HINT)
-        raise Exception(LOGIN_PARSE_HINT)
+        logger.info("小红书笔记未解析: 页面没有笔记内容")
+        raise Exception(TEMPORARY_PARSE_HINT)
 
     def _xiaohongshu_media(self, note: dict) -> dict:
         from yt_dlp.utils.traversal import traverse_obj
@@ -747,7 +767,7 @@ class VideoProcessor:
         if media.get("is_image") and not media.get("urls"):
             raise Exception(NO_MEDIA_HINT)
         if not media.get("urls"):
-            raise Exception(LOGIN_PARSE_HINT)
+            raise Exception(TEMPORARY_PARSE_HINT)
         dest = output_dir / f"audio_{unique_id}.m4a"
         last_err = None
         for video_url in media["urls"][:4]:
@@ -764,7 +784,7 @@ class VideoProcessor:
             except Exception as e:
                 last_err = e
                 logger.info("小红书直链失败，试下一条: %s", _clean(str(e))[:160])
-        raise Exception(_clean(str(last_err) if last_err else LOGIN_PARSE_HINT))
+        raise Exception(_clean(str(last_err) if last_err else TEMPORARY_PARSE_HINT))
 
     def _bvid(self, url: str, info: Optional[dict] = None) -> Optional[str]:
         for raw in (url, (info or {}).get("webpage_url"), (info or {}).get("id")):
@@ -1406,7 +1426,7 @@ class VideoProcessor:
                 if media.get("is_image") and not media.get("urls"):
                     raise Exception(NO_MEDIA_HINT)
                 if not media.get("urls"):
-                    raise Exception(LOGIN_PARSE_HINT)
+                    raise Exception(TEMPORARY_PARSE_HINT)
                 return None, video_title, None, video_duration, False, page_meta
             except Exception as e:
                 clean_err = _clean(str(e))
@@ -1536,7 +1556,7 @@ class VideoProcessor:
             clean_err = _clean(str(e))
             low = clean_err.lower()
             if self._is_xiaohongshu(url) and "no video formats" in low:
-                raise Exception(LOGIN_PARSE_HINT)
+                raise Exception(TEMPORARY_PARSE_HINT)
             if self._is_douyin(url) and (
                 "fresh cookies" in low or "not necessarily logged in" in low
             ):
@@ -1920,7 +1940,7 @@ class VideoProcessor:
             logger.error(f"下载视频失败: {clean_err}")
             low = clean_err.lower()
             if self._is_xiaohongshu(url) and "no video formats" in low:
-                raise Exception(LOGIN_PARSE_HINT)
+                raise Exception(TEMPORARY_PARSE_HINT)
             if self._is_douyin(url) and (
                 "fresh cookies" in low or "not necessarily logged in" in low
             ):
