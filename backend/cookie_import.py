@@ -210,6 +210,12 @@ _PRIMARY_COOKIE = {
 }
 
 
+def missing_cookie_message(primary: str) -> str:
+    """400 copy: name the cookie and say which cell to paste."""
+    name = primary or "SESSDATA"
+    return f"没读到 {name}。请复制 {name} 的 Value 再贴进来"
+
+
 def build_netscape_text(text: str, site: str = "bilibili") -> str:
     """Validate pasted SESSDATA / cookies.txt and return Netscape text.
 
@@ -224,7 +230,7 @@ def build_netscape_text(text: str, site: str = "bilibili") -> str:
     if not _looks_like_netscape(raw):
         raw = _as_netscape(raw, site)
     if not raw or not _cookie_text_has_login(raw, meta):
-        raise CookieImportError(f"没读到 {primary}")
+        raise CookieImportError(missing_cookie_message(primary))
     raw = _refresh_session_expiry(raw)
     return raw if raw.endswith("\n") else raw + "\n"
 

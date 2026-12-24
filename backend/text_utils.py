@@ -384,8 +384,11 @@ def is_login_required(text: str) -> bool:
     # 抖音要的是浏览器访客 Cookie，不一定已登录。
     if "fresh cookies" in low or "not necessarily logged in" in low:
         return True
-    if "300031" in raw or "this page isn't available" in low:
-        return True
+    # 小红书 300031 是「当前笔记暂时无法浏览」，不是登录墙。
+    if "300031" in raw or "当前笔记暂时无法浏览" in raw or "你访问的页面不见了" in raw:
+        return False
+    if "this page isn't available" in low:
+        return False
     if "登录状态" in raw or "需要登录后" in raw:
         return True
     if "不接受登录 Cookie" in raw:

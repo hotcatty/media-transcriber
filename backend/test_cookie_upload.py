@@ -8,7 +8,7 @@ from __future__ import annotations
 import unittest
 
 import cookie_import
-from cookie_import import CookieImportError
+from cookie_import import CookieImportError, missing_cookie_message
 
 
 # Shapes copied from Chrome's Application → Cookies → Value cell.
@@ -81,6 +81,28 @@ class CookieUploadTests(unittest.TestCase):
         report = _read(dirty, "bilibili")
         self.assertEqual(report["length"], len(dirty) - 1)
 
+    def test_devtools_header_bare_value_and_quotes_are_accepted(self):
+        dy = "7c8e91ab34cd56ef7890ab12cd34ef56"
+        xhs = "040069b210d2e1f3a8c7b6e5d4c3b2a1"
+        table = "\n".join([
+            "Name\tValue\tDomain\tPath",
+            f"sessionid\t{dy}\t.douyin.com\t/",
+        ])
+        header = f"Cookie: ttwid=1|abcdef0123456789; sessionid={dy}"
+        quoted = f'  "{dy}"  '
+        for text in (table, header, dy, quoted):
+            report = _read(text, "douyin")
+            self.assertTrue(report["found"], text[:40])
+            self.assertEqual(report["name"], "sessionid")
+            self.assertEqual(report["length"], len(dy))
+        xhs_table = f"web_session\t{xhs}\t.xiaohongshu.com\t/"
+        xhs_header = f"cookie: web_session={xhs}"
+        for text in (xhs_table, xhs_header, xhs, f"'{xhs}'"):
+            report = _read(text, "xiaohongshu")
+            self.assertTrue(report["found"], text[:40])
+            self.assertEqual(report["name"], "web_session")
+            self.assertEqual(report["length"], len(xhs))
+
     def test_not_a_cookie_is_still_rejected(self):
         for site, primary, text in (
             ("bilibili", "SESSDATA", "2f793ba…"),
@@ -90,7 +112,8 @@ class CookieUploadTests(unittest.TestCase):
         ):
             with self.assertRaises(CookieImportError) as caught:
                 cookie_import.build_netscape_text(text, site)
-            self.assertEqual(str(caught.exception), f"没读到 {primary}")
+            self.assertEqual(str(caught.exception), missing_cookie_message(primary))
+            self.assertIn("Value", str(caught.exception))
 
 
 if __name__ == "__main__":
